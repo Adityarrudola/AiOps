@@ -154,12 +154,14 @@ async def add_request_id(request: Request, call_next):
 @app.post("/chaos/memory-leak")
 def trigger_memory_leak(active: bool):
     chaos_state["memory_leak_active"] = active
+    observability_logger.metrics_scanner.force_memory_leak = active
     observability_logger.log_event(logging.WARNING, f"Memory leak set to {active}", category="system")
     return {"status": "memory_leak", "active": active}
 
 @app.post("/chaos/cpu-spike")
 def trigger_cpu_spike(active: bool):
     chaos_state["cpu_spike_active"] = active
+    observability_logger.metrics_scanner.force_cpu_spike = active
     observability_logger.log_event(logging.CRITICAL if active else logging.INFO, f"CPU spike set to {active}", category="system")
     if active:
         # Block thread temporarily to simulate spike

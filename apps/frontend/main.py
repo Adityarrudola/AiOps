@@ -28,7 +28,7 @@ PROMETHEUS_URL = "http://prometheus:9090"
 st.title("AIOps Observability & Incident Response Center")
 
 # --- CONTROLS & CHAOS ENGINE ---
-with st.expander("⚙️ Platform Controls & Synthetic Chaos Engine", expanded=False):
+with st.expander("Platform Controls & Synthetic Chaos Engine", expanded=False):
     col_ctrl1, col_ctrl2, col_ctrl3 = st.columns(3)
     with col_ctrl1:
         st.subheader("General Settings")
@@ -36,6 +36,7 @@ with st.expander("⚙️ Platform Controls & Synthetic Chaos Engine", expanded=F
         st.markdown("**Email Alert Dispatcher**")
         email_alerts = st.checkbox("Enable Alerts", value=True)
         email_id = st.text_input("Alert Email ID", value="adityarrudola@gmail.com")
+        smtp_pass = st.text_input("Gmail App Password (Sender: same as Email ID)", type="password", help="Requires a 16-digit Google App Password if 2FA is enabled.")
         alert_thresh = st.selectbox("Alert Threshold", ["Info", "Warning", "Error", "Critical"], index=2)
         if st.button("Save Alert Config"):
             st.success(f"Alerts configured! Will send to: {email_id}")
@@ -58,7 +59,7 @@ with st.expander("⚙️ Platform Controls & Synthetic Chaos Engine", expanded=F
         if st.button("Simulate Slow API"):
             requests.post(f"{BACKEND_URL}/chaos/slow-api?active=true")
         st.markdown("---")
-        if st.button("✅ Restore All Chaos / DB"):
+        if st.button("Restore All Chaos / DB"):
             requests.post(f"{BACKEND_URL}/chaos/db-outage?active=false")
             requests.post(f"{BACKEND_URL}/chaos/traffic-burst?active=false")
             requests.post(f"{BACKEND_URL}/chaos/slow-api?active=false")
@@ -86,7 +87,7 @@ except:
 
 # --- INFRASTRUCTURE ---
 st.markdown("---")
-st.header("🏗️ Infrastructure Dashboard")
+st.header("Infrastructure Dashboard")
 
 def fetch_prom_metric(query, step="15s"):
     try:
@@ -159,7 +160,7 @@ with col_c2:
 
 # --- SYSTEM TOPOLOGY ---
 st.markdown("---")
-st.header("🕸️ System Topology & Architecture")
+st.header("System Topology & Architecture")
 st.markdown("""
 <div style="background:#1E293B; padding: 20px; border-radius: 10px; text-align: center; border: 1px solid #334155;">
     <h3 style="color: #38BDF8;">AIOps Observability Platform</h3>
@@ -169,7 +170,7 @@ st.markdown("""
 
 # --- APP PERFORMANCE ---
 st.markdown("---")
-st.header("🚀 Application Performance Dashboard")
+st.header("Application Performance Dashboard")
 col_p1, col_p2 = st.columns(2)
 with col_p1:
     rps_df = fetch_prom_metric('sum(rate(http_requests_total[1m]))')
@@ -193,7 +194,7 @@ with col_p2:
 
 col_p3, col_p4 = st.columns(2)
 with col_p3:
-    queue_df = fetch_prom_metric('queue_size')
+    queue_df = fetch_prom_metric('app_queue_size')
     if not queue_df.empty:
         fig_q = px.line(queue_df, x="timestamp", y="value", title="Active Queue Depth")
         fig_q.update_traces(line_color="#F59E0B")
@@ -203,7 +204,7 @@ with col_p3:
         st.info("Waiting for Queue Depth data...")
         
 with col_p4:
-    users_df = fetch_prom_metric('active_users')
+    users_df = fetch_prom_metric('app_active_users')
     if not users_df.empty:
         fig_u = px.line(users_df, x="timestamp", y="value", title="Active Users / Connections")
         fig_u.update_traces(line_color="#8B5CF6")
@@ -214,16 +215,24 @@ with col_p4:
 
 # --- AI INSIGHTS ---
 st.markdown("---")
-st.header("🧠 AI System Insights & Root Cause Analysis")
+st.header("AI System Insights & Root Cause Analysis")
 try:
     ins_res = requests.get(f"{ML_URL}/insights", timeout=2).json()
     for ins in ins_res.get("insights", []):
-        st.info(f"💡 {ins}")
+        st.info(f"{ins}")
 except:
     st.write("Insights unavailable.")
     
 st.markdown("---")
 st.subheader("Active Anomalies")
+
+import smtplib
+from email.mime.text import MIMEText
+from email.header import Header
+
+if 'last_alerted_anomaly' not in st.session_state:
+    st.session_state.last_alerted_anomaly = None
+
 try:
     anom_res = requests.get(f"{ML_URL}/anomalies", timeout=2).json()
     anomalies = anom_res.get("anomalies", [])
@@ -231,17 +240,52 @@ try:
         df_anom = pd.DataFrame(anomalies)
         df_anom['timestamp'] = (pd.to_datetime(df_anom['timestamp'], unit='s') + pd.Timedelta(hours=5, minutes=30)).dt.strftime('%H:%M:%S')
         st.dataframe(df_anom[["timestamp", "metric", "severity", "description", "root_cause"]], use_container_width=True)
-        st.warning(f"Alert dispatched to {email_id} for active anomalies!")
+        
+        # Real Email Dispatcher
+        latest_anom = anomalies[-1]
+        latest_time = latest_anom['timestamp']
+        if email_alerts and smtp_pass and st.session_state.last_alerted_anomaly != latest_time:
+            try:
+                # Sanitize inputs to prevent encoding crashes
+                clean_email = email_id.strip().replace("\xa0", "").replace(" ", "")
+                clean_pass = smtp_pass.strip().replace("\xa0", "").replace(" ", "")
+                
+                text_body = f"AIOps Alert!\n\nSeverity: {latest_anom['severity']}\nMetric: {latest_anom['metric']}\nDescription: {latest_anom['description']}\nRoot Cause: {latest_anom.get('root_cause', 'Unknown')}"
+                msg = MIMEText(text_body, 'plain', 'utf-8')
+                msg['Subject'] = Header(f"[AIOps] {latest_anom['severity']} Alert: {latest_anom['metric']}", 'utf-8')
+                msg['From'] = clean_email
+                msg['To'] = clean_email
+                
+                with smtplib.SMTP_SSL('smtp.gmail.com', 465) as server:
+                    server.login(clean_email, clean_pass)
+                    server.send_message(msg)
+                    
+                st.session_state.last_alerted_anomaly = latest_time
+                st.success(f"Real email alert successfully dispatched to {email_id}!")
+            except Exception as e:
+                st.error(f"Failed to send email: {e}")
+        elif email_alerts and not smtp_pass:
+            st.warning("Enter your Gmail App Password in 'Platform Controls' to enable real email alerts.")
+            
+        # Add dynamic UI visual alert
+        if st.session_state.last_alerted_anomaly != latest_time:
+            st.toast(f"{latest_anom['severity']} ANOMALY DETECTED: {latest_anom['metric']}")
+            if not (email_alerts and smtp_pass):
+                st.session_state.last_alerted_anomaly = latest_time
+        
+        elif email_alerts and st.session_state.last_alerted_anomaly == latest_time:
+            st.warning(f"Alert already dispatched to {email_id} for this anomaly to prevent spam.")
+            
         csv = df_anom.to_csv(index=False).encode('utf-8')
         st.download_button("Export Incident Report (CSV)", csv, "incident_report.csv", "text/csv")
     else:
         st.success("No active anomalies detected.")
-except:
+except Exception as e:
     st.warning("Could not reach ML Anomaly engine.")
 
 # --- FORECASTING ---
 st.markdown("---")
-st.header("🔮 Global Trend Forecast")
+st.header("Global Trend Forecast")
 horizon = st.radio("Forecast Horizon", ["1 Hour", "6 Hours", "12 Hours"], horizontal=True)
 h_val = 1 if "1" in horizon else 6 if "6" in horizon else 12
 
@@ -270,18 +314,15 @@ except:
 
 # --- INCIDENT RESPONSE DASHBOARD ---
 st.markdown("---")
-st.header("⏱️ Incident Response & Historical Tracking")
+st.header("Incident Response & Historical Tracking")
 try:
     history_res = requests.get(f"{ML_URL}/incidents/history", timeout=2).json()
     if history_res:
         df_hist = pd.DataFrame(history_res)
         
-        # Determine pseudo MTTR (just for demo purposes in roadmap)
-        mttr = "4m 12s" if len(df_hist) > 5 else "Under calculation"
-        c_i1, c_i2, c_i3 = st.columns(3)
+        c_i1, c_i2 = st.columns(2)
         c_i1.metric("Total Historical Incidents", len(df_hist))
-        c_i2.metric("Mean Time To Recovery (MTTR)", mttr)
-        c_i3.metric("Critical Incidents (24h)", len(df_hist[df_hist['severity'] == 'CRITICAL']))
+        c_i2.metric("Critical Incidents (24h)", len(df_hist[df_hist['severity'] == 'CRITICAL']))
         
         def color_hist(row):
             if row['severity'] == 'CRITICAL': return ['background-color: rgba(239, 68, 68, 0.2)'] * len(row)
@@ -296,7 +337,7 @@ except:
 
 # --- LIVE LOGS ---
 st.markdown("---")
-st.header("📜 Live Log Streaming (Loki)")
+st.header("Live Log Streaming (Loki)")
 try:
     log_res = requests.get(f"{ML_URL}/analyze-logs", timeout=2).json()
     logs = log_res.get("recent_logs", [])

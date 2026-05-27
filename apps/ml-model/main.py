@@ -142,17 +142,20 @@ def detect_anomalies(background_tasks: BackgroundTasks):
     cpu_data = query_prometheus("system_cpu_percent", 15)
     anomalies = []
     
-    if cpu_data and len(cpu_data[0].get("values", [])) >= 10:
+    if cpu_data and len(cpu_data[0].get("values", [])) >= 2:
         values = [float(val[1]) for val in cpu_data[0]["values"]]
         times = [float(val[0]) for val in cpu_data[0]["values"]]
         
         # Z-Score / EMA Deviation
         df = pd.DataFrame({"val": values})
-        ema = df["val"].ewm(span=5).mean()
+        ema = df["val"].ewm(span=3).mean()
         std = df["val"].std()
         
         for t, v, e in zip(times, values, ema):
-            if abs(v - e) > (std * 2.5) and v > 70:
+            deviation = abs(v - e)
+            threshold = max(std * 2.0, 5.0)
+            
+            if (deviation > threshold and v > 70) or v > 85:
                 severity = "CRITICAL" if v > 90 else "HIGH" if v > 80 else "MEDIUM"
                 root_cause = "Unknown"
                 if v > 80: root_cause = "Traffic burst likely causing latency degradation"

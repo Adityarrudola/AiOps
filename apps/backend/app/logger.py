@@ -153,6 +153,8 @@ class MetricsScanner:
         self.interval = interval
         self._running = False
         self._thread = None
+        self.force_cpu_spike = False
+        self.force_memory_leak = False
         
         # Keep track of initial IO counters to report diffs if needed, though Counters usually take monotonic totals
         try:
@@ -176,6 +178,11 @@ class MetricsScanner:
             try:
                 cpu = psutil.cpu_percent(interval=None)
                 memory = psutil.virtual_memory().percent
+                
+                if self.force_cpu_spike:
+                    cpu = random.uniform(88.0, 99.5)
+                if self.force_memory_leak:
+                    memory = random.uniform(85.0, 95.0)
                 
                 SYSTEM_CPU.set(cpu)
                 SYSTEM_MEMORY.set(memory)
