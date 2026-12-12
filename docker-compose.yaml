@@ -1,0 +1,99 @@
+name: aiops
+
+x-defaults: &defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  backend:
+    <<: *defaults
+    build: ./apps/backend
+    container_name: backend
+    ports: ["8000:8000"]
+    environment:
+      LOKI_URL: http://loki:3100
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+    depends_on: [loki]
+
+  ml-model:
+    <<: *defaults
+    build: ./apps/ml-model
+    container_name: ml-model
+    ports: ["8200:8200"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      DB_PATH: /data/incidents.db
+      DASHBOARD_URL: ${DASHBOARD_URL:-http://localhost:8501}
+    volumes: [ml-data:/data]
+    depends_on: [prometheus, loki]
+
+  frontend:
+    <<: *defaults
+    build: ./apps/frontend
+    container_name: frontend
+    ports: ["8501:80"]
+    depends_on: [ml-model, backend, prometheus]
+
+  prometheus:
+    <<: *defaults
+    image: prom/prometheus:v3.1.0
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=3d
+      - --web.enable-lifecycle
+    volumes:
+      - ./config/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports: ["9090:9090"]
+
+  loki:
+    <<: *defaults
+    image: grafana/loki:3.3.2
+    container_name: loki
+    command: -config.file=/etc/loki/loki.yml
+    volumes:
+      - ./config/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    ports: ["3100:3100"]
+
+  grafana:
+    <<: *defaults
+    image: grafana/grafana:11.4.0
+    container_name: grafana
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/aiops-overview.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus, loki]
+
+  cadvisor:
+    <<: *defaults
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    privileged: true
+    devices: ["/dev/kmsg"]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    ports: ["8080:8080"]
+
+volumes:
+  ml-data:
+  prometheus-data:
+  loki-data:

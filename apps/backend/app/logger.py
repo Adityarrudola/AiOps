@@ -1,273 +1,215 @@
-import logging
+"""Structured logging, Loki shipping and Prometheus metrics for the backend."""
 import json
+import logging
+import os
+import queue
+import random
+import threading
 import time
 import uuid
-import random
-import psutil
-import threading
-import queue
-import requests
 from typing import Optional
 
-# Prometheus Metrics
-from prometheus_client import Counter, Histogram, Gauge, Summary
+import psutil
+import requests
+from prometheus_client import Counter, Gauge, Histogram
 
-REQUEST_COUNT = Counter('http_requests_total', 'Total HTTP requests', ['method', 'endpoint', 'status', 'error_type'])
-REQUEST_LATENCY = Histogram('http_request_duration_seconds', 'HTTP request latency', ['method', 'endpoint'])
-# Advanced App Metrics
-APP_RETRY_COUNT = Counter('app_retries_total', 'Total application retries', ['endpoint'])
-APP_QUEUE_SIZE = Gauge('app_queue_size', 'Current request queue size')
-APP_ACTIVE_USERS = Gauge('app_active_users', 'Current active users simulated')
-APP_THREAD_COUNT = Gauge('app_thread_count', 'Active application threads')
-# System/Infra Metrics
-SYSTEM_CPU = Gauge('system_cpu_percent', 'System CPU usage percent')
-SYSTEM_MEMORY = Gauge('system_memory_percent', 'System memory usage percent')
-NETWORK_IO_BYTES_SENT = Counter('network_io_bytes_sent_total', 'Network bytes sent')
-NETWORK_IO_BYTES_RECV = Counter('network_io_bytes_recv_total', 'Network bytes received')
-DISK_IO_READ_BYTES = Counter('disk_io_read_bytes_total', 'Disk read bytes')
-DISK_IO_WRITE_BYTES = Counter('disk_io_write_bytes_total', 'Disk write bytes')
-CONTAINER_RESTARTS = Counter('container_restarts_total', 'Simulated container restarts')
-# AI Inference Metrics
-INFERENCE_COUNT = Counter('ai_inferences_total', 'Total AI inferences', ['model_name'])
-INFERENCE_LATENCY = Histogram('ai_inference_duration_seconds', 'AI inference latency', ['model_name'])
-MODEL_ACCURACY = Gauge('ai_model_accuracy', 'AI model accuracy', ['model_name'])
+SERVICE_NAME = os.getenv("SERVICE_NAME", "backend")
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
+LOKI_URL = os.getenv("LOKI_URL", "http://loki:3100").rstrip("/")
+
+# --- Prometheus metrics -----------------------------------------------------
+REQUEST_COUNT = Counter(
+    "http_requests_total", "Total HTTP requests", ["method", "endpoint", "status", "error_type"]
+)
+REQUEST_LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request latency",
+    ["method", "endpoint"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+)
+APP_QUEUE_SIZE = Gauge("app_queue_size", "Current request queue size")
+APP_ACTIVE_USERS = Gauge("app_active_users", "Current simulated active users")
+APP_THREAD_COUNT = Gauge("app_thread_count", "Active application threads")
+CHAOS_ACTIVE = Gauge("chaos_fault_active", "1 if a chaos fault is injected", ["fault"])
+
+SYSTEM_CPU = Gauge("system_cpu_percent", "System CPU usage percent")
+SYSTEM_MEMORY = Gauge("system_memory_percent", "System memory usage percent")
+NETWORK_IO_BYTES_SENT = Counter("network_io_bytes_sent_total", "Network bytes sent")
+NETWORK_IO_BYTES_RECV = Counter("network_io_bytes_recv_total", "Network bytes received")
+DISK_IO_READ_BYTES = Counter("disk_io_read_bytes_total", "Disk read bytes")
+DISK_IO_WRITE_BYTES = Counter("disk_io_write_bytes_total", "Disk write bytes")
+
+LOG_SHIP_FAILURES = Counter("log_ship_failures_total", "Log batches that failed to reach Loki")
+LOG_LINES_SHIPPED = Counter("log_lines_shipped_total", "Log lines delivered to Loki")
 
 
 class JSONFormatter(logging.Formatter):
-    def __init__(self, service_name: str = "backend"):
-        super().__init__()
-        self.service_name = service_name
-        self._lock = threading.Lock()
+    """Renders each record as one JSON object (the Loki line body)."""
 
-    def format(self, record):
-        with self._lock:
-            log_record = {
-                "timestamp": record.created,
-                "level": record.levelname,
-                "message": record.getMessage(),
-                "logger": record.name,
-                "thread": record.thread,
-                "process": record.process,
-                "category": getattr(record, "category", "system"), # api, auth, db, cache, system, ml
-
-                # Request metadata
-                "endpoint": getattr(record, "endpoint", None),
-                "method": getattr(record, "method", "GET"),
-                "status": getattr(record, "status", None),
-                "latency_ms": getattr(record, "latency", None),
-
-                # System metrics snapshot
-                "cpu_usage_percent": psutil.cpu_percent(interval=None),
-                "memory_usage_percent": psutil.virtual_memory().percent,
-
-                # Tracing
-                "request_id": getattr(record, "request_id", str(uuid.uuid4())),
-                "user_id": getattr(record, "user_id", None),
-
-                # Error Context
-                "error_type": getattr(record, "error_type", None),
-                "stack_trace": getattr(record, "stack_trace", None),
-                "incident_tag": getattr(record, "incident_tag", None),
-
-                # Loki labels (used by Loki push handler for stream grouping)
-                "labels": {
-                    "level": record.levelname.lower(),
-                    "service": self.service_name,
-                    "category": getattr(record, "category", "system"),
-                    "environment": "development"
-                }
-            }
-
-            # Remove None values
-            log_record["labels"] = {k: v for k, v in log_record["labels"].items() if v is not None}
-            log_record = {k: v for k, v in log_record.items() if v is not None or k == "labels"}
-
-            return json.dumps(log_record, default=str)
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "timestamp": record.created,
+            "level": record.levelname.lower(),
+            "message": record.getMessage(),
+            "service": SERVICE_NAME,
+            "category": getattr(record, "category", "system"),
+            "endpoint": getattr(record, "endpoint", None),
+            "method": getattr(record, "method", None),
+            "status": getattr(record, "status", None),
+            "latency_ms": getattr(record, "latency", None),
+            "request_id": getattr(record, "request_id", None),
+            "error_type": getattr(record, "error_type", None),
+        }
+        if record.exc_info:
+            entry["stack_trace"] = self.formatException(record.exc_info)
+        return json.dumps({k: v for k, v in entry.items() if v is not None}, default=str)
 
 
 class LokiPushHandler(logging.Handler):
-    """Asynchronous logging handler that pushes log records directly to Loki HTTP API."""
-    def __init__(self, loki_url: str = "http://loki:3100/loki/api/v1/push", service_name: str = "backend"):
-        super().__init__()
-        self.loki_url = loki_url
-        self.service_name = service_name
-        self.queue = queue.Queue()
-        self.running = True
-        self.worker_thread = threading.Thread(target=self._worker, daemon=True)
-        self.worker_thread.start()
+    """Queues records and ships them to Loki in batches from a background thread."""
 
-    def emit(self, record):
+    def __init__(self, url: str, batch_size: int = 200, flush_interval: float = 1.0):
+        super().__init__()
+        self.url = f"{url}/loki/api/v1/push"
+        self.batch_size = batch_size
+        self.flush_interval = flush_interval
+        self.queue: "queue.Queue[tuple]" = queue.Queue(maxsize=10_000)
+        self._stop = threading.Event()
+        self._session = requests.Session()
+        threading.Thread(target=self._worker, daemon=True, name="loki-shipper").start()
+
+    def emit(self, record: logging.LogRecord) -> None:
         try:
-            formatted_record = self.format(record)
-            cat = getattr(record, "category", "system")
-            self.queue.put((record.created, record.levelname.lower(), cat, formatted_record))
+            line = self.format(record)
+            item = (record.created, record.levelname.lower(), getattr(record, "category", "system"), line)
+            self.queue.put_nowait(item)
+        except queue.Full:
+            LOG_SHIP_FAILURES.inc()
         except Exception:
             self.handleError(record)
 
-    def _worker(self):
-        while self.running:
-            batch = []
-            start_time = time.time()
-            while len(batch) < 100 and (time.time() - start_time) < 1.0:
+    def _worker(self) -> None:
+        while not self._stop.is_set():
+            batch, deadline = [], time.time() + self.flush_interval
+            while len(batch) < self.batch_size and time.time() < deadline:
                 try:
-                    item = self.queue.get(timeout=0.1)
-                    batch.append(item)
-                    self.queue.task_done()
+                    batch.append(self.queue.get(timeout=0.1))
                 except queue.Empty:
-                    break
-
+                    continue
             if batch:
-                self._send_batch(batch)
+                self._send(batch)
 
-    def _send_batch(self, batch):
+    def _send(self, batch) -> None:
+        streams: dict = {}
+        for ts, level, category, line in batch:
+            key = (level, category)
+            stream = streams.setdefault(key, {
+                "stream": {"service": SERVICE_NAME, "env": ENVIRONMENT, "level": level, "category": category},
+                "values": [],
+            })
+            stream["values"].append([str(int(ts * 1e9)), line])
         try:
-            streams = {}
-            for timestamp_s, level, cat, msg in batch:
-                timestamp_ns = str(int(timestamp_s * 1e9))
-                key = (self.service_name, level, cat)
-                if key not in streams:
-                    streams[key] = {
-                        "stream": {
-                            "service": self.service_name,
-                            "level": level,
-                            "category": cat
-                        },
-                        "values": []
-                    }
-                streams[key]["values"].append([timestamp_ns, msg])
+            resp = self._session.post(self.url, json={"streams": list(streams.values())}, timeout=3)
+            resp.raise_for_status()
+            LOG_LINES_SHIPPED.inc(len(batch))
+        except requests.RequestException:
+            # Loki may still be starting; count the loss rather than spamming stderr.
+            LOG_SHIP_FAILURES.inc()
 
-            payload = {"streams": list(streams.values())}
-            headers = {'Content-type': 'application/json'}
-            requests.post(self.loki_url, data=json.dumps(payload), headers=headers, timeout=2)
-        except Exception as e:
-            pass # Silent fail
-
-    def close(self):
-        self.running = False
+    def close(self) -> None:
+        self._stop.set()
         super().close()
 
 
 class MetricsScanner:
-    def __init__(self, logger: logging.Logger, interval: int = 5):
-        self.logger = logger
+    """Samples host metrics into Prometheus gauges. Chaos flags overlay synthetic pressure."""
+
+    def __init__(self, interval: float = 5.0):
         self.interval = interval
-        self._running = False
-        self._thread = None
         self.force_cpu_spike = False
         self.force_memory_leak = False
-        
-        # Keep track of initial IO counters to report diffs if needed, though Counters usually take monotonic totals
-        try:
-            self.net_io_start = psutil.net_io_counters()
-            self.disk_io_start = psutil.disk_io_counters()
-        except:
-            pass
+        self._leak_level = 0.0
+        self._stop = threading.Event()
+        self._net = psutil.net_io_counters()
+        self._disk = psutil.disk_io_counters()
 
-    def start(self):
-        self._running = True
-        self._thread = threading.Thread(target=self._scan_metrics, daemon=True)
-        self._thread.start()
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True, name="metrics-scanner").start()
 
-    def stop(self):
-        self._running = False
-        if self._thread:
-            self._thread.join()
+    def stop(self) -> None:
+        self._stop.set()
 
-    def _scan_metrics(self):
-        while self._running:
+    def _run(self) -> None:
+        psutil.cpu_percent(interval=None)  # prime the counter
+        while not self._stop.wait(self.interval):
             try:
-                cpu = psutil.cpu_percent(interval=None)
-                memory = psutil.virtual_memory().percent
-                
-                if self.force_cpu_spike:
-                    cpu = random.uniform(88.0, 99.5)
-                if self.force_memory_leak:
-                    memory = random.uniform(85.0, 95.0)
-                
-                SYSTEM_CPU.set(cpu)
-                SYSTEM_MEMORY.set(memory)
-                APP_THREAD_COUNT.set(threading.active_count())
+                self._sample()
+            except Exception:
+                logging.getLogger(SERVICE_NAME).exception(
+                    "Metrics scan failed", extra={"category": "system", "error_type": "metrics_scan"}
+                )
 
-                # Simulate some random network/disk I/O based on current activity
-                NETWORK_IO_BYTES_SENT.inc(random.randint(1000, 50000))
-                NETWORK_IO_BYTES_RECV.inc(random.randint(1000, 50000))
-                DISK_IO_READ_BYTES.inc(random.randint(500, 20000))
-                DISK_IO_WRITE_BYTES.inc(random.randint(500, 20000))
+    def _sample(self) -> None:
+        cpu = psutil.cpu_percent(interval=None)
+        mem = psutil.virtual_memory().percent
 
-                # We don't log every scan to Loki to save noise, but metrics are updated
-            except Exception as e:
-                self.logger.error(f"Metrics scan error: {e}", extra={"error_type": "metrics_scan", "category": "system"})
-            time.sleep(self.interval)
+        if self.force_cpu_spike:
+            cpu = max(cpu, random.uniform(88.0, 99.0))
+        # A leak ramps up gradually instead of jumping, so forecasting has a trend to find.
+        if self.force_memory_leak:
+            self._leak_level = min(self._leak_level + random.uniform(1.0, 2.5), 45.0)
+        else:
+            self._leak_level = max(self._leak_level - 5.0, 0.0)
+        mem = min(mem + self._leak_level, 99.0)
+
+        SYSTEM_CPU.set(cpu)
+        SYSTEM_MEMORY.set(mem)
+        APP_THREAD_COUNT.set(threading.active_count())
+
+        net, disk = psutil.net_io_counters(), psutil.disk_io_counters()
+        if net and self._net:
+            NETWORK_IO_BYTES_SENT.inc(max(net.bytes_sent - self._net.bytes_sent, 0))
+            NETWORK_IO_BYTES_RECV.inc(max(net.bytes_recv - self._net.bytes_recv, 0))
+            self._net = net
+        if disk and self._disk:
+            DISK_IO_READ_BYTES.inc(max(disk.read_bytes - self._disk.read_bytes, 0))
+            DISK_IO_WRITE_BYTES.inc(max(disk.write_bytes - self._disk.write_bytes, 0))
+            self._disk = disk
 
 
 class ObservabilityLogger:
-    def __init__(self, service_name: str = "backend"):
-        self.service_name = service_name
-        self.logger = logging.getLogger(service_name)
-        self.formatter = JSONFormatter(service_name)
-        
-        self.console_handler = logging.StreamHandler()
-        self.console_handler.setFormatter(self.formatter)
-        
-        self.loki_handler = LokiPushHandler(service_name=service_name)
-        self.loki_handler.setFormatter(self.formatter)
-
+    def __init__(self):
+        self.logger = logging.getLogger(SERVICE_NAME)
         self.logger.setLevel(logging.INFO)
-        self.logger.addHandler(self.console_handler)
-        self.logger.addHandler(self.loki_handler)
         self.logger.propagate = False
+        formatter = JSONFormatter()
+        for handler in (logging.StreamHandler(), LokiPushHandler(LOKI_URL)):
+            handler.setFormatter(formatter)
+            self.logger.addHandler(handler)
+        self.metrics_scanner = MetricsScanner()
 
-        self.metrics_scanner = MetricsScanner(self.logger)
-
-    def start_scanning(self):
+    def start_scanning(self) -> None:
         self.metrics_scanner.start()
 
-    def stop_scanning(self):
+    def stop_scanning(self) -> None:
         self.metrics_scanner.stop()
 
-    def log_request(self, endpoint: str, method: str, status: int, latency: float,
-                    request_id: Optional[str] = None, user_id: Optional[int] = None,
-                    error_type: str = "none", **kwargs):
+    def log_request(self, endpoint: str, method: str, status: int, latency_ms: float,
+                    request_id: Optional[str] = None, error_type: str = "none") -> None:
         REQUEST_COUNT.labels(method=method, endpoint=endpoint, status=str(status), error_type=error_type).inc()
-        REQUEST_LATENCY.labels(method=method, endpoint=endpoint).observe(latency / 1000)
+        REQUEST_LATENCY.labels(method=method, endpoint=endpoint).observe(latency_ms / 1000)
+        level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.INFO
+        self.logger.log(level, f"{method} {endpoint} -> {status} in {latency_ms:.0f}ms", extra={
+            "category": "api", "endpoint": endpoint, "method": method, "status": status,
+            "latency": round(latency_ms, 2), "request_id": request_id or uuid.uuid4().hex[:12],
+            "error_type": None if error_type == "none" else error_type,
+        })
 
-        extra = {
-            "category": "api",
-            "endpoint": endpoint,
-            "method": method,
-            "status": status,
-            "latency": latency,
-            "request_id": request_id or str(uuid.uuid4()),
-            "user_id": user_id,
-            "error_type": error_type,
-            **kwargs
-        }
-        level = logging.INFO
-        if status >= 500:
-            level = logging.ERROR
-        elif status >= 400:
-            level = logging.WARNING
-            
-        self.logger.log(level, f"Request {method} {endpoint} - {status}", extra=extra)
+    def log_event(self, level: int, message: str, category: str = "system", **extra) -> None:
+        self.logger.log(level, message, extra={"category": category, **extra})
 
-    def log_event(self, level: int, message: str, category: str = "system", **kwargs):
-        extra = {"category": category, **kwargs}
-        self.logger.log(level, message, extra=extra)
-
-    def update_gauge(self, name: str, value: float):
-        if name == 'queue_size':
-            APP_QUEUE_SIZE.set(value)
-        elif name == 'active_users':
-            APP_ACTIVE_USERS.set(value)
-
-    def log_error(self, category: str, error_type: str, message: str, request_id: Optional[str] = None, **kwargs):
-        extra = {
-            "category": category,
-            "error_type": error_type,
-            "request_id": request_id,
-            **kwargs
-        }
-        self.logger.error(message, extra=extra)
+    def set_gauge(self, name: str, value: float) -> None:
+        {"queue_size": APP_QUEUE_SIZE, "active_users": APP_ACTIVE_USERS}[name].set(value)
 
 
 observability_logger = ObservabilityLogger()
