@@ -78,8 +78,12 @@ def analyse_once() -> None:
     ANOMALY_SCORE.set(active[-1].score if active else 0)
     OPEN_INCIDENTS.set(len(open_incidents))
     ANALYSIS_DURATION.set(time.time() - started)
+    z_frame = result.z_frame if result.z_frame is not None else df * 0
+    signals = {"timestamps": [float(t) for t in df.index],
+               "series": {c: {"values": [round(float(v), 4) for v in df[c]],
+                              "z": [round(float(v), 2) for v in z_frame[c]]} for c in df.columns}}
     snapshot.update(
-        updated_at=time.time(), latest=latest, health=health, model=result.model,
+        updated_at=time.time(), latest=latest, signals=signals, health=health, model=result.model,
         baseline=result.baseline, z=result.latest_z, root_causes=causes, log_errors=log_errors,
         anomalies=[dict(timestamp=p.timestamp, score=p.score, signals=p.signals, values=p.values,
                         severity=analytics.severity_for(p.values, p.signals)) for p in result.points],
@@ -141,6 +145,12 @@ def build_insights(open_incidents) -> list:
     if not out and not open_incidents:
         out.append({"level": "ok", "text": "All signals are within their learned baselines."})
     return out
+
+
+@app.get("/api/signals")
+def signals():
+    """All analysed signals over the analysis window, with each point's robust z-score."""
+    return snapshot.get("signals") or {"timestamps": [], "series": {}}
 
 
 @app.get("/api/anomalies")

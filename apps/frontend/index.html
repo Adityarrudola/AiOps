@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentinel · AIOps Observability</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='%23C94F6D'/><circle cx='16' cy='16' r='5' fill='%23FBF8F4'/></svg>">
+  <link rel="stylesheet" href="styles.css">
+  <script src="vendor/echarts.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">SENTINEL</span>
+    <span class="brand-sub">AIOps Observability</span>
+    <span id="status-pill" class="pill pill-muted">CONNECTING</span>
+  </div>
+  <div class="kpis">
+    <div class="kpi"><span class="kpi-ico">◎</span><div><div class="kpi-label">Health score</div><div class="kpi-value"><span id="k-health">–</span><small id="k-health-d"></small></div></div></div>
+    <div class="kpi"><span class="kpi-ico">⇅</span><div><div class="kpi-label">Throughput</div><div class="kpi-value"><span id="k-rps">–</span><small>req/s</small></div></div></div>
+    <div class="kpi"><span class="kpi-ico">⚠</span><div><div class="kpi-label">Error ratio</div><div class="kpi-value"><span id="k-err">–</span><small id="k-err-d"></small></div></div></div>
+    <div class="kpi"><span class="kpi-ico">◷</span><div><div class="kpi-label">p95 latency</div><div class="kpi-value"><span id="k-p95">–</span><small>ms</small></div></div></div>
+  </div>
+</header>
+
+<nav class="tabs">
+  <div class="tab-list" role="tablist">
+    <a href="#overview" class="tab" data-view="overview">Overview</a>
+    <a href="#anomalies" class="tab" data-view="anomalies">Anomalies &amp; RCA</a>
+    <a href="#forecast" class="tab" data-view="forecast">Forecast</a>
+    <a href="#incidents" class="tab" data-view="incidents">Incidents <span id="tab-inc-count" class="tab-badge" hidden></span></a>
+    <a href="#logs" class="tab" data-view="logs">Logs</a>
+    <a href="#chaos" class="tab" data-view="chaos">Chaos Lab <span id="tab-chaos-count" class="tab-badge" hidden></span></a>
+    <a href="#alerts" class="tab" data-view="alerts">Alerts</a>
+  </div>
+  <div class="tab-tools">
+    <span id="updated" class="muted small"></span>
+    <select id="refresh" title="Auto-refresh">
+      <option value="5">Refresh 5s</option>
+      <option value="10" selected>Refresh 10s</option>
+      <option value="30">Refresh 30s</option>
+      <option value="0">Paused</option>
+    </select>
+    <a class="tool-link" href="http://localhost:3000" target="_blank" rel="noopener">Grafana ↗</a>
+  </div>
+</nav>
+
+<main>
+  <!-- OVERVIEW -->
+  <section id="view-overview" class="view grid">
+    <article class="card span-5">
+      <h2>Signal heatmap</h2>
+      <p class="sub">deviation of each signal from its learned baseline · last 30 min</p>
+      <div id="c-heatmap" class="chart h-260"></div>
+      <div class="card-foot"><span class="scale"><i class="s0"></i><i class="s1"></i><i class="s2"></i><i class="s3"></i><i class="s4"></i> normal → anomalous (|z|)</span><span id="heat-peak" class="strong"></span></div>
+    </article>
+    <article class="card span-3">
+      <h2>Health score</h2>
+      <p class="sub">100 minus weighted penalties</p>
+      <div id="c-health" class="chart h-180"></div>
+      <div id="health-penalties" class="pill-rows"></div>
+    </article>
+    <article class="card span-4">
+      <h2>Traffic &amp; errors</h2>
+      <p class="sub">requests per second vs error ratio</p>
+      <div id="c-traffic" class="chart h-260"></div>
+      <div class="card-foot"><span id="traffic-note" class="muted"></span></div>
+    </article>
+
+    <article class="card span-5">
+      <h2>Endpoint performance</h2>
+      <p class="sub">golden signals per API route · last 2 min</p>
+      <table class="tbl" id="t-endpoints">
+        <thead><tr><th>Endpoint</th><th class="r">Req/s</th><th class="r">p95</th><th class="r">Error rate</th><th class="r">Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </article>
+    <article class="card span-3">
+      <h2>Root-cause analysis</h2>
+      <p class="sub">ranked hypotheses from metrics + logs</p>
+      <div id="rca-mini"></div>
+    </article>
+    <article class="card span-4">
+      <h2>Open incidents</h2>
+      <p class="sub">opened, deduplicated and resolved automatically</p>
+      <div id="inc-mini" class="people"></div>
+      <div class="foot-box"><span>Mean time to resolve</span><span id="mttr-mini" class="accent">–</span></div>
+    </article>
+
+    <article class="card span-6">
+      <h2>Compute</h2>
+      <p class="sub">CPU and memory utilisation · dashed = baseline</p>
+      <div id="c-compute" class="chart h-220"></div>
+    </article>
+    <article class="card span-6">
+      <h2>Latency &amp; saturation</h2>
+      <p class="sub">p95 latency and request queue depth</p>
+      <div id="c-latency" class="chart h-220"></div>
+    </article>
+  </section>
+
+  <!-- ANOMALIES -->
+  <section id="view-anomalies" class="view grid" hidden>
+    <article class="card span-8">
+      <h2>Anomaly timeline</h2>
+      <p class="sub">anomalous samples over the signals that triggered them · <span id="anom-model"></span></p>
+      <div id="c-timeline" class="chart h-300"></div>
+    </article>
+    <article class="card span-4">
+      <h2>Deviation now</h2>
+      <p class="sub">robust z-score of the latest sample · threshold 3.5σ</p>
+      <div id="c-zbars" class="chart h-300"></div>
+    </article>
+    <article class="card span-7">
+      <h2>Root-cause hypotheses</h2>
+      <p class="sub">confidence = weighted share of expected evidence present</p>
+      <div id="rca-full"></div>
+    </article>
+    <article class="card span-5">
+      <h2>Errors in logs</h2>
+      <p class="sub">error types parsed from Loki · last 3 min</p>
+      <div id="c-errtypes" class="chart h-260"></div>
+    </article>
+    <article class="card span-12">
+      <h2>Detected anomalies</h2>
+      <p class="sub">last 15 min, newest first</p>
+      <table class="tbl" id="t-anoms">
+        <thead><tr><th>Time</th><th>Severity</th><th>Score</th><th>Signals</th><th class="r">CPU</th><th class="r">Errors</th><th class="r">p95</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </article>
+  </section>
+
+  <!-- FORECAST -->
+  <section id="view-forecast" class="view grid" hidden>
+    <article class="card span-12">
+      <div class="card-head">
+        <div><h2>Capacity forecast</h2><p class="sub">Holt-Winters · damped trend + 5-min seasonality · 80% prediction band</p></div>
+        <div class="seg" id="fc-metric"><button data-v="memory" class="on">Memory</button><button data-v="cpu">CPU</button></div>
+        <div class="seg" id="fc-horizon"><button data-v="15">15m</button><button data-v="30" class="on">30m</button><button data-v="60">60m</button></div>
+      </div>
+      <div id="c-forecast" class="chart h-360"></div>
+    </article>
+    <article class="card span-3 stat"><h2>Now</h2><div id="fc-now" class="big">–</div><p class="sub">latest observed</p></article>
+    <article class="card span-3 stat"><h2>Forecast</h2><div id="fc-end" class="big">–</div><p class="sub" id="fc-end-sub">at end of horizon</p></article>
+    <article class="card span-3 stat"><h2>Threshold breach</h2><div id="fc-breach" class="big">–</div><p class="sub">90% threshold</p></article>
+    <article class="card span-3 stat"><h2>Model</h2><div id="fc-model" class="big small-big">–</div><p class="sub" id="fc-rmse"></p></article>
+  </section>
+
+  <!-- INCIDENTS -->
+  <section id="view-incidents" class="view grid" hidden>
+    <article class="card span-3 stat"><h2>Open</h2><div id="i-open" class="big">–</div><p class="sub">currently active</p></article>
+    <article class="card span-3 stat"><h2>Critical</h2><div id="i-crit" class="big">–</div><p class="sub">all time</p></article>
+    <article class="card span-3 stat"><h2>MTTR</h2><div id="i-mttr" class="big">–</div><p class="sub">mean time to resolve</p></article>
+    <article class="card span-3 stat"><h2>Recorded</h2><div id="i-total" class="big">–</div><p class="sub">total incidents</p></article>
+    <article class="card span-12">
+      <h2>Active incidents</h2>
+      <p class="sub">evidence and suggested remediation</p>
+      <div id="inc-open"></div>
+    </article>
+    <article class="card span-12">
+      <div class="card-head"><div><h2>History</h2><p class="sub">most recent 200</p></div><button class="btn ghost" id="inc-export">Export CSV</button></div>
+      <table class="tbl" id="t-incidents">
+        <thead><tr><th>#</th><th>Opened</th><th>Severity</th><th>Root cause</th><th>Confidence</th><th class="r">Duration</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </article>
+  </section>
+
+  <!-- LOGS -->
+  <section id="view-logs" class="view grid" hidden>
+    <article class="card span-3 stat"><h2>Critical</h2><div id="l-critical" class="big">–</div><p class="sub">last 15 min</p></article>
+    <article class="card span-3 stat"><h2>Error</h2><div id="l-error" class="big">–</div><p class="sub">last 15 min</p></article>
+    <article class="card span-3 stat"><h2>Warning</h2><div id="l-warning" class="big">–</div><p class="sub">last 15 min</p></article>
+    <article class="card span-3 stat"><h2>Info</h2><div id="l-info" class="big">–</div><p class="sub">last 15 min</p></article>
+    <article class="card span-12">
+      <div class="card-head">
+        <div><h2>Log stream</h2><p class="sub">structured JSON logs from Loki</p></div>
+        <div class="seg multi" id="log-levels"><button data-v="critical" class="on">Critical</button><button data-v="error" class="on">Error</button><button data-v="warning" class="on">Warning</button><button data-v="info">Info</button></div>
+        <input id="log-search" type="search" placeholder="Search messages, endpoints, error types…">
+      </div>
+      <div class="log-wrap"><table class="tbl" id="t-logs">
+        <thead><tr><th>Time</th><th>Level</th><th>Category</th><th>Message</th><th>Endpoint</th><th>Error type</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </article>
+  </section>
+
+  <!-- CHAOS -->
+  <section id="view-chaos" class="view grid" hidden>
+    <article class="card span-12 intro">
+      <div>
+        <h2>Chaos lab</h2>
+        <p class="sub">Inject a fault and watch the pipeline respond: detection in ~30 s, an incident with a ranked root cause, and auto-resolution ~2 min after you clear it.</p>
+      </div>
+      <div class="intro-right"><span class="muted">Synthetic load</span> <span id="chaos-rate" class="accent strong">–</span> <button class="btn" id="chaos-reset">Clear all faults</button></div>
+    </article>
+    <div id="chaos-grid" class="span-12 grid inner"></div>
+  </section>
+
+  <!-- ALERTS -->
+  <section id="view-alerts" class="view grid" hidden>
+    <article class="card span-4"><h2>Email</h2><p class="sub">SMTP notifications</p><div id="a-email"></div></article>
+    <article class="card span-4"><h2>Webhook</h2><p class="sub">Slack-compatible incoming webhook</p><div id="a-webhook"></div></article>
+    <article class="card span-4"><h2>Policy</h2><p class="sub">when notifications are sent</p><div id="a-policy"></div></article>
+    <article class="card span-12">
+      <div class="card-head"><div><h2>Delivery history</h2><p class="sub">alerts are sent by the ML engine, even with no dashboard open</p></div><button class="btn" id="alert-test">Send test alert</button></div>
+      <table class="tbl" id="t-alerts">
+        <thead><tr><th>Time</th><th>Channel</th><th>Subject</th><th>Result</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </article>
+  </section>
+</main>
+
+<footer class="footer">Prometheus · Loki · scikit-learn IsolationForest · statsmodels Holt-Winters</footer>
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>

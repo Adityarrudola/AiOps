@@ -37,14 +37,8 @@ services:
     <<: *defaults
     build: ./apps/frontend
     container_name: frontend
-    ports: ["8501:8501"]
-    environment:
-      ML_URL: http://ml-model:8200
-      BACKEND_URL: http://backend:8000
-      PROMETHEUS_URL: http://prometheus:9090
-      GRAFANA_PUBLIC_URL: http://localhost:3000
-      DISPLAY_TZ: ${DISPLAY_TZ:-UTC}
-    depends_on: [ml-model, backend]
+    ports: ["8501:80"]
+    depends_on: [ml-model, backend, prometheus]
 
   prometheus:
     <<: *defaults

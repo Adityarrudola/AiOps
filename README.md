@@ -4,6 +4,8 @@ An end-to-end AIOps platform that **collects metrics and logs, detects anomalies
 
 Everything runs locally with one command.
 
+![Sentinel overview: CPU saturation incident in progress](docs/screenshots/overview.png)
+
 ![Python](https://img.shields.io/badge/python-3.11-blue) ![Prometheus](https://img.shields.io/badge/Prometheus-v3-orange) ![Loki](https://img.shields.io/badge/Loki-3.3-yellow) ![Grafana](https://img.shields.io/badge/Grafana-11-F46800) ![scikit-learn](https://img.shields.io/badge/scikit--learn-IsolationForest-F7931E) ![statsmodels](https://img.shields.io/badge/statsmodels-Holt--Winters-8CAAE6)
 
 ---
@@ -32,7 +34,7 @@ Everything runs locally with one command.
 | **Incident management** | Incidents open automatically, are grouped by root cause, escalate in severity, and resolve automatically once the signals have been normal for 2 minutes. They're stored in SQLite, and the dashboard shows MTTR. |
 | **Alerting** | Email (SMTP) and Slack-compatible webhook alerts are sent by the ML engine when an incident opens, escalates or resolves, even when no one has the dashboard open. Prometheus rules act as a fixed-threshold safety net. |
 | **Chaos lab** | Eight faults you can inject: CPU spike, memory leak, DB outage, traffic burst, slow API, disk pressure, thread deadlock and packet loss. |
-| **Dashboards** | A Streamlit console with Overview, Anomalies & RCA, Forecast, Incidents, Logs, Chaos Lab and Alerts pages, plus a ready-made Grafana dashboard. |
+| **Dashboards** | **Sentinel**, a single-page web console (vanilla JS + ECharts, served by nginx) with Overview, Anomalies & RCA, Forecast, Incidents, Logs, Chaos Lab and Alerts tabs, plus a ready-made Grafana dashboard. |
 
 ## Architecture
 
@@ -54,7 +56,7 @@ flowchart LR
     end
 
     subgraph UI["Visualisation & alerting"]
-        ST["Streamlit console"]
+        ST["Sentinel web console<br/>(SPA via nginx)"]
         GF["Grafana"]
         AL["Email / Webhook"]
     end
@@ -67,9 +69,9 @@ flowchart LR
     ML --> DB
     ML -- "/metrics" --> PROM
     ML -- "notify" --> AL
-    ST -- "REST" --> ML
-    ST -- "chaos toggles" --> BE
-    ST -- "PromQL" --> PROM
+    ST -- "/ml → REST" --> ML
+    ST -- "/backend → chaos toggles" --> BE
+    ST -- "/prom → PromQL (read-only)" --> PROM
     GF --> PROM
     GF --> LOKI
 ```
@@ -133,7 +135,7 @@ Prerequisites: Docker with Compose v2 (Docker Desktop is fine) and about 2 GB of
 ```bash
 git clone https://github.com/Adityarrudola/AiOps.git
 cd AiOps
-cp .env.example .env        # optional: alert settings and display timezone
+cp .env.example .env        # optional: alert settings
 docker compose up -d --build
 ```
 
@@ -141,10 +143,20 @@ Open **http://localhost:8501**. The ML engine needs about **8 minutes** of histo
 
 Stop with `docker compose down`, or `docker compose down -v` to also delete stored metrics, logs and incidents.
 
+## Dashboard
+
+| Anomalies & root-cause analysis | Incidents |
+|---|---|
+| ![Anomalies](docs/screenshots/anomalies.png) | ![Incidents](docs/screenshots/incidents.png) |
+| **Forecast** | **Chaos lab** |
+| ![Forecast](docs/screenshots/forecast.png) | ![Chaos lab](docs/screenshots/chaos.png) |
+
+The console is a dependency-free single-page app. nginx serves it and proxies `/ml`, `/backend` and read-only `/prom` to the services, so the browser never needs direct access to container ports. Tabs use hash routing (`#overview`, `#incidents`, …) and keep refreshing in place.
+
 ## Demo walkthrough
 
-1. **Overview:** check that the health score is about 100 and the charts show the 5-minute load cycle.
-2. **Chaos Lab:** turn on **Db Outage**.
+1. **Overview:** check that the health score is about 100, the signal heatmap is pale, and the traffic chart shows the 5-minute load cycle.
+2. **Chaos Lab:** switch on **DB outage**.
 3. Within about 30 seconds the error ratio spikes, the health score drops, and **Anomalies & RCA** shows *Database connectivity failure* as the most likely cause, with evidence from both metrics and logs.
 4. **Incidents:** a critical incident is open, and an alert is sent if one is configured.
 5. Turn the fault off. About 2 minutes later the incident resolves and MTTR updates.
@@ -155,7 +167,7 @@ Stop with `docker compose down`, or `docker compose down -v` to also delete stor
 
 | Service | URL | Purpose |
 |---|---|---|
-| Streamlit console | http://localhost:8501 | Main UI |
+| Sentinel console | http://localhost:8501 | Main UI (SPA) |
 | Grafana | http://localhost:3000 | Dashboards (anonymous viewer; admin/`GRAFANA_ADMIN_PASSWORD`) |
 | ML engine API | http://localhost:8200/docs | OpenAPI docs |
 | Backend API | http://localhost:8000/docs | Chaos endpoints and metrics |
@@ -169,7 +181,6 @@ Settings come from `.env` (see [`.env.example`](.env.example)).
 
 | Variable | Default | Description |
 |---|---|---|
-| `DISPLAY_TZ` | `UTC` | Timezone for dashboard timestamps, e.g. `Asia/Kolkata` |
 | `SMTP_HOST` / `SMTP_PORT` | `smtp.gmail.com` / `465` | SMTP server (465 = SSL, otherwise STARTTLS) |
 | `SMTP_USER` / `SMTP_PASSWORD` | – | SMTP credentials. For Gmail, use an [App Password](https://myaccount.google.com/apppasswords) |
 | `ALERT_EMAIL_TO` | – | Alert recipient |
@@ -217,7 +228,7 @@ These ML engine settings can be changed by environment variable: `ANALYSIS_INTER
 │   │   ├── app/alerts.py      email + webhook notifications
 │   │   ├── app/main.py        API + background analysis loop
 │   │   └── tests/             unit tests for analytics
-│   └── frontend/           Streamlit console
+│   └── frontend/           Sentinel SPA (index.html, app.js, styles.css) + nginx reverse proxy
 ├── config/
 │   ├── prometheus/         scrape config + alert rules
 │   ├── loki/               Loki 3 config (TSDB, 72 h retention)
@@ -236,7 +247,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 python -m pytest -q
 ```
 
-Rebuild a single service after a change: `docker compose up -d --build ml-model`.
+Rebuild a single service after a change: `docker compose up -d --build ml-model`. The frontend has no build step: edit `apps/frontend/*.{html,js,css}` and run `docker compose up -d --build frontend`.
 
 ## Limitations
 

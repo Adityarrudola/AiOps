@@ -41,6 +41,7 @@ class DetectionResult:
     latest_z: Dict[str, float] = field(default_factory=dict)
     baseline: Dict[str, float] = field(default_factory=dict)
     model: str = "none"
+    z_frame: Optional[pd.DataFrame] = None
 
 
 def build_frame(series: Dict[str, Sequence[Tuple[float, float]]], step: float = 15.0) -> pd.DataFrame:
@@ -85,6 +86,7 @@ def detect_anomalies(df: pd.DataFrame, contamination: float = 0.03) -> Detection
     z = (df - median) / scale
     result.baseline = {k: float(v) for k, v in median.items()}
     result.latest_z = {k: float(v) for k, v in z.iloc[-1].items()}
+    result.z_frame = z
 
     forest_flags = pd.Series(False, index=df.index)
     forest_scores = pd.Series(0.0, index=df.index)
