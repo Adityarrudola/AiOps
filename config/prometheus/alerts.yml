@@ -1,0 +1,25 @@
+# Static guard-rail rules. The ML engine handles adaptive detection; these are the
+# classic threshold alerts you would keep alongside it.
+groups:
+  - name: golden-signals
+    rules:
+      - alert: HighErrorRatio
+        expr: |
+          (sum(rate(http_requests_total{endpoint=~"/api/.*",status=~"5.."}[2m])) or vector(0))
+            / clamp_min(sum(rate(http_requests_total{endpoint=~"/api/.*"}[2m])), 0.001) > 0.10
+        for: 1m
+        labels: {severity: high}
+        annotations:
+          summary: "Error ratio above 10% for 1 minute"
+      - alert: HighP95Latency
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{endpoint=~"/api/.*"}[2m]))) > 1
+        for: 1m
+        labels: {severity: high}
+        annotations:
+          summary: "p95 latency above 1s"
+      - alert: AIOpsHealthLow
+        expr: aiops_health_score < 60
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "AIOps health score below 60"

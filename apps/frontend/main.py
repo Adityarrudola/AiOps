@@ -1,364 +1,469 @@
-import streamlit as st
-import requests
-import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
+"""AIOps Observability dashboard (Streamlit)."""
+import os
 import time
-import docker
+from datetime import timedelta
+from typing import Optional
 
-try:
-    docker_client = docker.from_env()
-    docker_containers = {c.name: c.id for c in docker_client.containers.list()}
-except Exception as e:
-    docker_containers = {}
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
 
-st.set_page_config(page_title="AIOps Observability", layout="wide")
+ML_URL = os.getenv("ML_URL", "http://ml-model:8200")
+BACKEND_URL = os.getenv("BACKEND_URL", "http://backend:8000")
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
+GRAFANA_URL = os.getenv("GRAFANA_PUBLIC_URL", "http://localhost:3000")
+DISPLAY_TZ = os.getenv("DISPLAY_TZ", "UTC")
 
+COLORS = {"primary": "#6366F1", "cpu": "#38BDF8", "memory": "#F472B6", "rps": "#34D399",
+          "errors": "#F87171", "latency": "#FBBF24", "queue": "#A78BFA", "muted": "#64748B"}
+SEV_COLORS = {"critical": "#EF4444", "high": "#F97316", "medium": "#EAB308", "low": "#64748B"}
+STATUS_COLORS = {"healthy": "#22C55E", "degraded": "#EAB308", "critical": "#EF4444"}
+
+st.set_page_config(page_title="AIOps Observability", page_icon="◉", layout="wide")
 st.markdown("""
-    <style>
-    .main { background-color: #0B0F19; color: #FFFFFF; }
-    .stMetric { background-color: #1E293B; padding: 15px; border-radius: 8px; border: 1px solid #334155; }
-    </style>
-""", unsafe_allow_html=True)
+<style>
+  .block-container {padding-top: 1.6rem; padding-bottom: 2rem; max-width: 1500px;}
+  [data-testid="stMetric"] {background: #111827; border: 1px solid #1F2937; border-radius: 10px; padding: 14px 16px;}
+  [data-testid="stMetricLabel"] p {color: #94A3B8; font-size: 0.8rem; text-transform: uppercase; letter-spacing: .04em;}
+  .pill {display:inline-block; padding:2px 10px; border-radius:999px; font-size:.75rem; font-weight:600;}
+  .card {background:#111827; border:1px solid #1F2937; border-radius:10px; padding:14px 16px; margin-bottom:10px;}
+  .card h4 {margin:0 0 4px 0; font-size:1rem;}
+  .muted {color:#94A3B8; font-size:.85rem;}
+  .ev {color:#CBD5E1; font-size:.85rem; margin:2px 0;}
+  h1, h2, h3 {letter-spacing: -.01em;}
+</style>""", unsafe_allow_html=True)
 
-ML_URL = "http://ml-model:8200"
-BACKEND_URL = "http://backend:8000"
-PROMETHEUS_URL = "http://prometheus:9090"
 
-st.title("AIOps Observability & Incident Response Center")
-
-# --- CONTROLS & CHAOS ENGINE ---
-with st.expander("Platform Controls & Synthetic Chaos Engine", expanded=False):
-    col_ctrl1, col_ctrl2, col_ctrl3 = st.columns(3)
-    with col_ctrl1:
-        st.subheader("General Settings")
-        refresh_rate = st.slider("Auto-Refresh Rate (s)", 2, 30, 5)
-        st.markdown("**Email Alert Dispatcher**")
-        email_alerts = st.checkbox("Enable Alerts", value=True)
-        email_id = st.text_input("Alert Email ID", value="adityarrudola@gmail.com")
-        smtp_pass = st.text_input("Gmail App Password (Sender: same as Email ID)", type="password", help="Requires a 16-digit Google App Password if 2FA is enabled.")
-        alert_thresh = st.selectbox("Alert Threshold", ["Info", "Warning", "Error", "Critical"], index=2)
-        if st.button("Save Alert Config"):
-            st.success(f"Alerts configured! Will send to: {email_id}")
-
-    with col_ctrl2:
-        st.subheader("Inject Infrastructure Chaos")
-        if st.button("Trigger CPU Spike"):
-            requests.post(f"{BACKEND_URL}/chaos/cpu-spike?active=true")
-        if st.button("Start Memory Leak Simulation"):
-            requests.post(f"{BACKEND_URL}/chaos/memory-leak?active=true")
-        if st.button("Simulate Disk Pressure"):
-            requests.post(f"{BACKEND_URL}/chaos/disk-pressure?active=true")
-        if st.button("Simulate DB Connection Drop"):
-            requests.post(f"{BACKEND_URL}/chaos/db-outage?active=true")
-            
-    with col_ctrl3:
-        st.subheader("Inject Application Chaos")
-        if st.button("Simulate Traffic Burst"):
-            requests.post(f"{BACKEND_URL}/chaos/traffic-burst?active=true")
-        if st.button("Simulate Slow API"):
-            requests.post(f"{BACKEND_URL}/chaos/slow-api?active=true")
-        st.markdown("---")
-        if st.button("Restore All Chaos / DB"):
-            requests.post(f"{BACKEND_URL}/chaos/db-outage?active=false")
-            requests.post(f"{BACKEND_URL}/chaos/traffic-burst?active=false")
-            requests.post(f"{BACKEND_URL}/chaos/slow-api?active=false")
-            requests.post(f"{BACKEND_URL}/chaos/disk-pressure?active=false")
-            requests.post(f"{BACKEND_URL}/chaos/cpu-spike?active=false")
-            requests.post(f"{BACKEND_URL}/chaos/memory-leak?active=false")
-
-# --- SECTION 1: SYSTEM HEALTH ---
-st.header("Overall System Health")
-try:
-    health = requests.get(f"{ML_URL}/health_score", timeout=2).json()
-    score = health.get("score", 100)
-    status = health.get("status", "Unknown")
-    
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("AI Health Score", f"{score}/100", status, delta_color="off" if score==100 else "inverse")
-    
-    log_res = requests.get(f"{ML_URL}/analyze-logs", timeout=2).json()
-    levels = log_res.get("summary", {}).get("levels", {})
-    c2.metric("Total Errors", levels.get("error", 0) + levels.get("critical", 0))
-    c3.metric("System Warnings", levels.get("warning", 0))
-    c4.metric("Traffic Status", "Nominal" if score > 80 else "Degraded")
-except:
-    st.error("ML Engine Offline")
-
-# --- INFRASTRUCTURE ---
-st.markdown("---")
-st.header("Infrastructure Dashboard")
-
-def fetch_prom_metric(query, step="15s"):
+# --- data access -------------------------------------------------------------------------
+def api(base: str, path: str, method: str = "get", timeout: float = 5, **params) -> Optional[dict]:
     try:
-        res = requests.get(f"{PROMETHEUS_URL}/api/v1/query_range", params={
-            "query": query, "start": time.time() - 300, "end": time.time(), "step": step
-        }, timeout=2).json()
-        data = res.get("data", {}).get("result", [])
-        if data:
-            df = pd.DataFrame(data[0]["values"], columns=["timestamp", "value"])
-            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s") + pd.Timedelta(hours=5, minutes=30)
-            df["value"] = df["value"].astype(float)
-            return df
-    except:
-        pass
-    return pd.DataFrame()
+        r = requests.request(method, f"{base}{path}", params=params, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException:
+        return None
 
-st.subheader("Global System Telemetry")
-col_t1, col_t2 = st.columns(2)
-with col_t1:
-    sys_cpu_df = fetch_prom_metric("system_cpu_percent")
-    if not sys_cpu_df.empty:
-        fig_sys_c = px.line(sys_cpu_df, x="timestamp", y="value", title="Global CPU Usage (%)")
-        fig_sys_c.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=250)
-        st.plotly_chart(fig_sys_c, use_container_width=True)
 
-with col_t2:
-    sys_mem_df = fetch_prom_metric("system_memory_percent")
-    if not sys_mem_df.empty:
-        fig_sys_m = px.line(sys_mem_df, x="timestamp", y="value", title="Global Memory Usage (%)")
-        fig_sys_m.update_traces(line_color="#EC4899")
-        fig_sys_m.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=250)
-        st.plotly_chart(fig_sys_m, use_container_width=True)
+def prom_range(query: str, minutes: int = 15, step: int = 15) -> pd.DataFrame:
+    end = time.time()
+    data = api(PROMETHEUS_URL, "/api/v1/query_range", query=query, start=end - minutes * 60, end=end, step=step)
+    try:
+        values = data["data"]["result"][0]["values"]
+    except (TypeError, KeyError, IndexError):
+        return pd.DataFrame(columns=["time", "value"])
+    df = pd.DataFrame(values, columns=["time", "value"])
+    df["time"] = to_local(df["time"].astype(float))
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    return df
 
-st.markdown("---")
-st.subheader("Per-Container cAdvisor Metrics")
-containers = ["backend", "frontend", "ml-model", "prometheus", "loki"]
-selected_container = st.selectbox("Select Container", containers)
 
-if selected_container == "backend":
-    cpu_query = "system_cpu_percent"
-    mem_query = "system_memory_percent"
-else:
-    long_id = docker_containers.get(selected_container, "")
-    if long_id:
-        cpu_query = f'rate(container_cpu_usage_seconds_total{{id=~"/docker/.*{long_id}.*"}}[1m]) * 100'
-        mem_query = f'container_memory_usage_bytes{{id=~"/docker/.*{long_id}.*"}} / 1024 / 1024'
-    else:
-        cpu_query = f'rate(container_cpu_usage_seconds_total{{name="{selected_container}"}}[1m]) * 100'
-        mem_query = f'container_memory_usage_bytes{{name="{selected_container}"}} / 1024 / 1024'
+def to_local(epoch_seconds) -> pd.Series:
+    return pd.to_datetime(epoch_seconds, unit="s", utc=True).dt.tz_convert(DISPLAY_TZ)
 
-col_c1, col_c2 = st.columns(2)
-with col_c1:
-    cpu_df = fetch_prom_metric(cpu_query)
-    if not cpu_df.empty:
-        fig_c = px.line(cpu_df, x="timestamp", y="value", title=f"[{selected_container}] CPU Usage (%)")
-        fig_c.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=300)
-        st.plotly_chart(fig_c, use_container_width=True)
-    else:
-        st.info(f"Waiting for CPU data for {selected_container}... (cAdvisor may be initializing)")
 
-with col_c2:
-    mem_df = fetch_prom_metric(mem_query)
-    if not mem_df.empty:
-        fig_m = px.line(mem_df, x="timestamp", y="value", title=f"[{selected_container}] Memory Usage (MB)")
-        fig_m.update_traces(line_color="#EC4899")
-        fig_m.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=300)
-        st.plotly_chart(fig_m, use_container_width=True)
-    else:
-        st.info(f"Waiting for Memory data for {selected_container}... (cAdvisor may be initializing)")
+def ts_local(epoch: float, fmt: str = "%H:%M:%S") -> str:
+    return pd.Timestamp(epoch, unit="s", tz="UTC").tz_convert(DISPLAY_TZ).strftime(fmt)
 
-# --- SYSTEM TOPOLOGY ---
-st.markdown("---")
-st.header("System Topology & Architecture")
-st.markdown("""
-<div style="background:#1E293B; padding: 20px; border-radius: 10px; text-align: center; border: 1px solid #334155;">
-    <h3 style="color: #38BDF8;">AIOps Observability Platform</h3>
-    <p>Frontend Dashboard <b>→</b> Backend (Generator) <b>→</b> Prometheus / Loki <b>→</b> Python ML Engine</p>
-</div>
-""", unsafe_allow_html=True)
 
-# --- APP PERFORMANCE ---
-st.markdown("---")
-st.header("Application Performance Dashboard")
-col_p1, col_p2 = st.columns(2)
-with col_p1:
-    rps_df = fetch_prom_metric('sum(rate(http_requests_total[1m]))')
-    if not rps_df.empty:
-        fig_rps = px.line(rps_df, x="timestamp", y="value", title="Global Requests Per Second (RPS)")
-        fig_rps.update_traces(line_color="#10B981")
-        fig_rps.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=300)
-        st.plotly_chart(fig_rps, use_container_width=True)
-    else:
-        st.info("Waiting for HTTP Request data...")
-        
-with col_p2:
-    err_df = fetch_prom_metric('sum(rate(http_requests_total{status=~"5.."}[1m]))')
-    if not err_df.empty:
-        fig_err = px.line(err_df, x="timestamp", y="value", title="HTTP Error Rate (5xx/sec)")
-        fig_err.update_traces(line_color="#EF4444")
-        fig_err.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=300)
-        st.plotly_chart(fig_err, use_container_width=True)
-    else:
-        st.info("No error data currently recorded.")
+def rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{alpha})"
 
-col_p3, col_p4 = st.columns(2)
-with col_p3:
-    queue_df = fetch_prom_metric('app_queue_size')
-    if not queue_df.empty:
-        fig_q = px.line(queue_df, x="timestamp", y="value", title="Active Queue Depth")
-        fig_q.update_traces(line_color="#F59E0B")
-        fig_q.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=250)
-        st.plotly_chart(fig_q, use_container_width=True)
-    else:
-        st.info("Waiting for Queue Depth data...")
-        
-with col_p4:
-    users_df = fetch_prom_metric('app_active_users')
-    if not users_df.empty:
-        fig_u = px.line(users_df, x="timestamp", y="value", title="Active Users / Connections")
-        fig_u.update_traces(line_color="#8B5CF6")
-        fig_u.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=250)
-        st.plotly_chart(fig_u, use_container_width=True)
-    else:
-        st.info("Waiting for Active Users data...")
 
-# --- AI INSIGHTS ---
-st.markdown("---")
-st.header("AI System Insights & Root Cause Analysis")
-try:
-    ins_res = requests.get(f"{ML_URL}/insights", timeout=2).json()
-    for ins in ins_res.get("insights", []):
-        st.info(f"{ins}")
-except:
-    st.write("Insights unavailable.")
-    
-st.markdown("---")
-st.subheader("Active Anomalies")
+def pill(text: str, color: str) -> str:
+    return f'<span class="pill" style="background:{color}22;color:{color};border:1px solid {color}55">{text}</span>'
 
-import smtplib
-from email.mime.text import MIMEText
-from email.header import Header
 
-if 'last_alerted_anomaly' not in st.session_state:
-    st.session_state.last_alerted_anomaly = None
+# --- charts ------------------------------------------------------------------------------
+def style(fig: go.Figure, height: int = 260, title: str = "") -> go.Figure:
+    fig.update_layout(
+        template="plotly_dark", height=height, title=dict(text=title, font=dict(size=14), x=0, xanchor="left"),
+        margin=dict(l=8, r=8, t=36 if title else 8, b=8), paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)", hovermode="x unified", showlegend=False,
+        xaxis=dict(gridcolor="#1F2937"), yaxis=dict(gridcolor="#1F2937", zeroline=False),
+    )
+    return fig
 
-try:
-    anom_res = requests.get(f"{ML_URL}/anomalies", timeout=2).json()
-    anomalies = anom_res.get("anomalies", [])
+
+def line_chart(df: pd.DataFrame, title: str, color: str, suffix: str = "", height: int = 240,
+               baseline: Optional[float] = None) -> None:
+    if df.empty:
+        st.markdown(f'<div class="card"><h4>{title}</h4><div class="muted">Waiting for data…</div></div>',
+                    unsafe_allow_html=True)
+        return
+    fig = go.Figure(go.Scatter(x=df["time"], y=df["value"], mode="lines", line=dict(color=color, width=2),
+                               fill="tozeroy", fillcolor=rgba(color, 0.10), hovertemplate=f"%{{y:.2f}}{suffix}<extra></extra>"))
+    if baseline is not None:
+        fig.add_hline(y=baseline, line=dict(color=COLORS["muted"], dash="dot", width=1),
+                      annotation_text="baseline", annotation_font_color=COLORS["muted"])
+    st.plotly_chart(style(fig, height, title), use_container_width=True, config={"displayModeBar": False})
+
+
+# --- sidebar -----------------------------------------------------------------------------
+PAGES = ["Overview", "Anomalies & RCA", "Forecast", "Incidents", "Logs", "Chaos Lab", "Alerts"]
+with st.sidebar:
+    st.markdown("### ◉ AIOps Platform")
+    page = st.radio("Navigate", PAGES, label_visibility="collapsed", key="page")
+    st.divider()
+    auto = st.toggle("Auto-refresh", value=True)
+    interval = st.select_slider("Every", options=[5, 10, 15, 30, 60], value=10, format_func=lambda s: f"{s}s",
+                                disabled=not auto)
+    window = st.select_slider("Time window", options=[5, 15, 30, 60], value=15, format_func=lambda m: f"{m} min")
+    st.divider()
+    st.markdown(f'<div class="muted">Prometheus · Loki · scikit-learn · statsmodels<br>'
+                f'<a href="{GRAFANA_URL}" target="_blank">Open Grafana ↗</a></div>', unsafe_allow_html=True)
+
+RUN_EVERY = timedelta(seconds=interval) if auto else None
+
+
+def header(title: str, subtitle: str) -> None:
+    st.markdown(f"## {title}")
+    st.markdown(f'<div class="muted" style="margin-top:-10px;margin-bottom:14px">{subtitle}</div>',
+                unsafe_allow_html=True)
+
+
+# --- pages -------------------------------------------------------------------------------
+@st.fragment(run_every=RUN_EVERY)
+def overview_page():
+    ov = api(ML_URL, "/api/overview")
+    if not ov:
+        st.error("ML engine is unreachable. Is the `ml-model` container running?")
+        return
+    health, latest, baseline = ov["health"], ov.get("latest", {}), ov.get("baseline", {})
+    status = health["status"]
+    updated = ts_local(ov["updated_at"]) if ov.get("updated_at") else "—"
+    st.markdown(f"{pill(status.upper(), STATUS_COLORS[status])} &nbsp; "
+                f'<span class="muted">Model: {ov["model"]} · last analysis {updated}</span>', unsafe_allow_html=True)
+    st.write("")
+
+    c = st.columns(6)
+    c[0].metric("Health score", f"{health['score']:.0f}/100",
+                f"-{sum(health['penalties'].values()):.0f} pts" if health["penalties"] else "no penalties",
+                delta_color="inverse" if health["penalties"] else "off")
+    c[1].metric("Requests / s", f"{latest.get('rps', 0):.1f}")
+    c[2].metric("Error ratio", f"{latest.get('error_ratio', 0):.1%}")
+    c[3].metric("p95 latency", f"{latest.get('p95_latency', 0) * 1000:.0f} ms")
+    c[4].metric("CPU · Memory", f"{latest.get('cpu', 0):.0f}% · {latest.get('memory', 0):.0f}%")
+    c[5].metric("Open incidents", ov["open_incidents"])
+
+    left, right = st.columns([2, 1])
+    with right:
+        st.markdown("#### AI insights")
+        for ins in ov["insights"]:
+            color = {"critical": SEV_COLORS["critical"], "warning": SEV_COLORS["medium"]}.get(ins["level"], "#22C55E")
+            st.markdown(f'<div class="card" style="border-left:3px solid {color}">{ins["text"]}</div>',
+                        unsafe_allow_html=True)
+        if health["penalties"]:
+            st.markdown("#### Score breakdown")
+            for k, v in sorted(health["penalties"].items(), key=lambda kv: -kv[1]):
+                st.progress(min(v / 35, 1.0), text=f"{k.capitalize()}: −{v:.0f}")
+    with left:
+        r1 = st.columns(2)
+        with r1[0]:
+            line_chart(prom_range('sum(rate(http_requests_total{endpoint=~"/api/.*"}[1m]))', window),
+                       "Throughput (req/s)", COLORS["rps"], baseline=baseline.get("rps"))
+        with r1[1]:
+            line_chart(prom_range('(sum(rate(http_requests_total{endpoint=~"/api/.*",status=~"5..|429"}[1m])) '
+                                  'or vector(0)) / clamp_min(sum(rate(http_requests_total{endpoint=~"/api/.*"}[1m])), 0.001) * 100',
+                                  window), "Error ratio (%)", COLORS["errors"], "%")
+        r2 = st.columns(2)
+        with r2[0]:
+            line_chart(prom_range('histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket'
+                                  '{endpoint=~"/api/.*"}[1m]))) * 1000', window),
+                       "p95 latency (ms)", COLORS["latency"], " ms")
+        with r2[1]:
+            line_chart(prom_range("app_queue_size", window), "Queue depth", COLORS["queue"])
+        r3 = st.columns(2)
+        with r3[0]:
+            line_chart(prom_range("system_cpu_percent", window), "CPU (%)", COLORS["cpu"], "%",
+                       baseline=baseline.get("cpu"))
+        with r3[1]:
+            line_chart(prom_range("system_memory_percent", window), "Memory (%)", COLORS["memory"], "%",
+                       baseline=baseline.get("memory"))
+
+    with st.expander("Per-container resources (cAdvisor)"):
+        name = st.selectbox("Container", ["backend", "ml-model", "frontend", "prometheus", "loki", "grafana"])
+        cc = st.columns(2)
+        with cc[0]:
+            line_chart(prom_range(f'sum(rate(container_cpu_usage_seconds_total{{name="{name}"}}[1m])) * 100', window),
+                       f"{name} CPU (% of one core)", COLORS["cpu"], "%")
+        with cc[1]:
+            line_chart(prom_range(f'sum(container_memory_working_set_bytes{{name="{name}"}}) / 1048576', window),
+                       f"{name} memory (MiB)", COLORS["memory"], " MiB")
+        st.caption("cAdvisor container metrics need a Linux Docker host; on Docker Desktop for Mac they can be empty.")
+
+
+@st.fragment(run_every=RUN_EVERY)
+def anomalies_page():
+    ov = api(ML_URL, "/api/overview") or {}
+    data = api(ML_URL, "/api/anomalies", minutes=window) or {"anomalies": []}
+    anomalies = data["anomalies"]
+
+    left, right = st.columns([3, 2])
+    with left:
+        st.markdown("#### Anomaly timeline")
+        cpu = prom_range("system_cpu_percent", window)
+        fig = go.Figure()
+        if not cpu.empty:
+            fig.add_trace(go.Scatter(x=cpu["time"], y=cpu["value"], name="CPU %", line=dict(color=COLORS["cpu"], width=2)))
+        err = prom_range('(sum(rate(http_requests_total{endpoint=~"/api/.*",status=~"5..|429"}[1m])) or vector(0)) '
+                         '/ clamp_min(sum(rate(http_requests_total{endpoint=~"/api/.*"}[1m])), 0.001) * 100', window)
+        if not err.empty:
+            fig.add_trace(go.Scatter(x=err["time"], y=err["value"], name="Error %", line=dict(color=COLORS["errors"], width=2)))
+        if anomalies:
+            a = pd.DataFrame(anomalies)
+            fig.add_trace(go.Scatter(
+                x=to_local(a["timestamp"]), y=[max(5, v.get("cpu", 0)) for v in a["values"]], mode="markers",
+                name="Anomaly", marker=dict(size=[8 + s * 10 for s in a["score"]],
+                                            color=[SEV_COLORS[s] for s in a["severity"]], line=dict(width=0)),
+                text=[", ".join(sig) for sig in a["signals"]], hovertemplate="%{text}<extra>anomaly</extra>"))
+        fig = style(fig, 330)
+        fig.update_layout(showlegend=True, legend=dict(orientation="h", y=1.08, x=0))
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+        st.markdown("#### Signal deviation from baseline")
+        z = ov.get("z", {})
+        if z:
+            labels = {"cpu": "CPU", "memory": "Memory", "rps": "Requests", "error_ratio": "Errors",
+                      "p95_latency": "p95 latency", "queue": "Queue"}
+            items = sorted(z.items(), key=lambda kv: kv[1])
+            fig = go.Figure(go.Bar(
+                x=[v for _, v in items], y=[labels.get(k, k) for k, _ in items], orientation="h",
+                marker_color=[SEV_COLORS["critical"] if abs(v) >= 3.5 else COLORS["primary"] for _, v in items],
+                hovertemplate="z = %{x:.1f}<extra></extra>"))
+            fig.add_vline(x=3.5, line=dict(color=SEV_COLORS["critical"], dash="dot", width=1))
+            st.plotly_chart(style(fig, 230), use_container_width=True, config={"displayModeBar": False})
+            st.caption("Robust z-score of the latest sample against the median/MAD of the last 30 minutes "
+                       "(excluding the most recent 3). Red bars cross the 3.5σ anomaly threshold.")
+
+    with right:
+        st.markdown("#### Root-cause analysis")
+        causes = ov.get("root_causes", [])
+        if not causes:
+            st.markdown('<div class="card"><h4>No active anomaly</h4><div class="muted">'
+                        'Inject a fault from the Chaos Lab to see the engine correlate metrics and logs.</div></div>',
+                        unsafe_allow_html=True)
+        for i, c in enumerate(causes):
+            color = SEV_COLORS["critical"] if i == 0 else SEV_COLORS["medium"]
+            ev = "".join(f'<div class="ev">• {e}</div>' for e in c["evidence"])
+            st.markdown(f'<div class="card" style="border-left:3px solid {color}">'
+                        f'<h4>{"Most likely: " if i == 0 else ""}{c["title"]}</h4>'
+                        f'<div class="muted">Confidence {c["confidence"]:.0%}</div>{ev}'
+                        f'<div class="ev" style="margin-top:6px"><b>Action:</b> {c["action"]}</div></div>',
+                        unsafe_allow_html=True)
+            st.progress(c["confidence"])
+        errs = ov.get("log_errors") or (api(ML_URL, "/api/logs", minutes=3, limit=1) or {}).get("error_types", {})
+        if errs:
+            st.markdown("#### Errors in logs (last 3 min)")
+            e = pd.Series(errs).sort_values()
+            fig = go.Figure(go.Bar(x=e.values, y=e.index, orientation="h", marker_color=COLORS["errors"]))
+            st.plotly_chart(style(fig, 40 + 28 * len(e)), use_container_width=True, config={"displayModeBar": False})
+
+    st.markdown("#### Detected anomalies")
     if anomalies:
-        df_anom = pd.DataFrame(anomalies)
-        df_anom['timestamp'] = (pd.to_datetime(df_anom['timestamp'], unit='s') + pd.Timedelta(hours=5, minutes=30)).dt.strftime('%H:%M:%S')
-        st.dataframe(df_anom[["timestamp", "metric", "severity", "description", "root_cause"]], use_container_width=True)
-        
-        # Real Email Dispatcher
-        latest_anom = anomalies[-1]
-        latest_time = latest_anom['timestamp']
-        if email_alerts and smtp_pass and st.session_state.last_alerted_anomaly != latest_time:
-            try:
-                # Sanitize inputs to prevent encoding crashes
-                clean_email = email_id.strip().replace("\xa0", "").replace(" ", "")
-                clean_pass = smtp_pass.strip().replace("\xa0", "").replace(" ", "")
-                
-                text_body = f"AIOps Alert!\n\nSeverity: {latest_anom['severity']}\nMetric: {latest_anom['metric']}\nDescription: {latest_anom['description']}\nRoot Cause: {latest_anom.get('root_cause', 'Unknown')}"
-                msg = MIMEText(text_body, 'plain', 'utf-8')
-                msg['Subject'] = Header(f"[AIOps] {latest_anom['severity']} Alert: {latest_anom['metric']}", 'utf-8')
-                msg['From'] = clean_email
-                msg['To'] = clean_email
-                
-                with smtplib.SMTP_SSL('smtp.gmail.com', 465) as server:
-                    server.login(clean_email, clean_pass)
-                    server.send_message(msg)
-                    
-                st.session_state.last_alerted_anomaly = latest_time
-                st.success(f"Real email alert successfully dispatched to {email_id}!")
-            except Exception as e:
-                st.error(f"Failed to send email: {e}")
-        elif email_alerts and not smtp_pass:
-            st.warning("Enter your Gmail App Password in 'Platform Controls' to enable real email alerts.")
-            
-        # Add dynamic UI visual alert
-        if st.session_state.last_alerted_anomaly != latest_time:
-            st.toast(f"{latest_anom['severity']} ANOMALY DETECTED: {latest_anom['metric']}")
-            if not (email_alerts and smtp_pass):
-                st.session_state.last_alerted_anomaly = latest_time
-        
-        elif email_alerts and st.session_state.last_alerted_anomaly == latest_time:
-            st.warning(f"Alert already dispatched to {email_id} for this anomaly to prevent spam.")
-            
-        csv = df_anom.to_csv(index=False).encode('utf-8')
-        st.download_button("Export Incident Report (CSV)", csv, "incident_report.csv", "text/csv")
+        rows = [{"Time": ts_local(a["timestamp"]), "Severity": a["severity"], "Score": a["score"],
+                 "Signals": ", ".join(f"{k} ({v:+.1f}σ)" for k, v in a["signals"].items()),
+                 "CPU %": a["values"].get("cpu"), "Error %": a["values"].get("error_ratio", 0) * 100,
+                 "p95 ms": a["values"].get("p95_latency", 0) * 1000} for a in reversed(anomalies)]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True, height=260, column_config={
+            "Score": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.2f"),
+            "Error %": st.column_config.NumberColumn(format="%.1f"),
+            "p95 ms": st.column_config.NumberColumn(format="%.0f")})
     else:
-        st.success("No active anomalies detected.")
-except Exception as e:
-    st.warning("Could not reach ML Anomaly engine.")
+        st.success(f"No anomalies in the last {window} minutes.")
 
-# --- FORECASTING ---
-st.markdown("---")
-st.header("Global Trend Forecast")
-horizon = st.radio("Forecast Horizon", ["1 Hour", "6 Hours", "12 Hours"], horizontal=True)
-h_val = 1 if "1" in horizon else 6 if "6" in horizon else 12
 
-col_f1, col_f2 = st.columns(2)
-try:
-    forecast = requests.get(f"{ML_URL}/forecast?horizon_hours={h_val}", timeout=3).json()
-    with col_f1:
-        cpu_f = pd.DataFrame(forecast.get("cpu", []))
-        if not cpu_f.empty:
-            cpu_f["time"] = pd.to_datetime(cpu_f["timestamp"], unit='s') + pd.Timedelta(hours=5, minutes=30)
-            fig_fc = px.area(cpu_f, x="time", y="predicted_value", title="CPU Forecast (%)")
-            fig_fc.update_traces(line_color='#8B5CF6', fillcolor='rgba(139, 92, 246, 0.2)')
-            fig_fc.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=300)
-            st.plotly_chart(fig_fc, use_container_width=True)
-            
-    with col_f2:
-        mem_f = pd.DataFrame(forecast.get("memory", []))
-        if not mem_f.empty:
-            mem_f["time"] = pd.to_datetime(mem_f["timestamp"], unit='s') + pd.Timedelta(hours=5, minutes=30)
-            fig_fm = px.area(mem_f, x="time", y="predicted_value", title="Memory Forecast (%)")
-            fig_fm.update_traces(line_color='#EC4899', fillcolor='rgba(236, 72, 153, 0.2)')
-            fig_fm.update_layout(template="plotly_dark", margin=dict(l=0, r=0, t=30, b=0), height=300)
-            st.plotly_chart(fig_fm, use_container_width=True)
-except:
-    st.warning("Forecast models building...")
+@st.fragment(run_every=RUN_EVERY)
+def forecast_page():
+    c = st.columns([1, 1, 1, 3])
+    metric = c[0].selectbox("Metric", ["memory", "cpu"], format_func=str.upper)
+    horizon = c[1].selectbox("Horizon", [15, 30, 60], index=1, format_func=lambda m: f"{m} min")
+    threshold = c[2].number_input("Alert threshold %", 50, 100, 90, step=5)
+    fc = api(ML_URL, "/api/forecast", timeout=10, metric=metric, horizon_min=horizon, threshold=threshold)
+    if not fc or not fc.get("points"):
+        st.info("Collecting history: the forecast needs about 10 minutes of data.")
+        return
+    hist = pd.DataFrame(fc["history"])
+    pts = pd.DataFrame(fc["points"])
+    hist["time"], pts["time"] = to_local(hist["timestamp"]), to_local(pts["timestamp"])
+    color = COLORS[metric]
+    fig = go.Figure([
+        go.Scatter(x=hist["time"], y=hist["value"], name="Observed", line=dict(color=color, width=2)),
+        go.Scatter(x=pts["time"], y=pts["upper"], line=dict(width=0), hoverinfo="skip", showlegend=False),
+        go.Scatter(x=pts["time"], y=pts["lower"], fill="tonexty", fillcolor=rgba(color, 0.13), line=dict(width=0),
+                   name="80% interval", hoverinfo="skip"),
+        go.Scatter(x=pts["time"], y=pts["value"], name="Forecast", line=dict(color=color, width=2, dash="dash")),
+    ])
+    fig.add_hline(y=threshold, line=dict(color=SEV_COLORS["critical"], dash="dot", width=1),
+                  annotation_text=f"threshold {threshold}%", annotation_font_color=SEV_COLORS["critical"])
+    fig = style(fig, 420)
+    fig.update_layout(showlegend=True, legend=dict(orientation="h", y=1.06, x=0))
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
-# --- INCIDENT RESPONSE DASHBOARD ---
-st.markdown("---")
-st.header("Incident Response & Historical Tracking")
-try:
-    history_res = requests.get(f"{ML_URL}/incidents/history", timeout=2).json()
-    if history_res:
-        df_hist = pd.DataFrame(history_res)
-        
-        c_i1, c_i2 = st.columns(2)
-        c_i1.metric("Total Historical Incidents", len(df_hist))
-        c_i2.metric("Critical Incidents (24h)", len(df_hist[df_hist['severity'] == 'CRITICAL']))
-        
-        def color_hist(row):
-            if row['severity'] == 'CRITICAL': return ['background-color: rgba(239, 68, 68, 0.2)'] * len(row)
-            if row['severity'] == 'HIGH': return ['background-color: rgba(245, 158, 11, 0.2)'] * len(row)
-            return [''] * len(row)
-            
-        st.dataframe(df_hist.style.apply(color_hist, axis=1), use_container_width=True, height=250)
+    k = st.columns(4)
+    k[0].metric("Now", f"{hist['value'].iloc[-1]:.1f}%")
+    k[1].metric(f"In {horizon} min", f"{pts['value'].iloc[-1]:.1f}%",
+                f"{pts['value'].iloc[-1] - hist['value'].iloc[-1]:+.1f} pts", delta_color="inverse")
+    if fc.get("breach_at"):
+        mins = (fc["breach_at"] - time.time()) / 60
+        k[2].metric("Threshold breach", f"~{max(mins, 0):.0f} min", ts_local(fc["breach_at"], "%H:%M"),
+                    delta_color="off")
     else:
-        st.success("No historical incidents recorded.")
-except:
-    st.info("Incident history database initializing...")
+        k[2].metric("Threshold breach", "Not expected", f"within {horizon} min", delta_color="off")
+    k[3].metric("Model", fc["model"].replace("_", " "), f"RMSE {fc.get('rmse', 0):.2f}", delta_color="off")
+    st.caption("Holt-Winters exponential smoothing with a damped additive trend; additive seasonality "
+               "(5-minute load cycle) is used once two full cycles of history exist.")
 
-# --- LIVE LOGS ---
-st.markdown("---")
-st.header("Live Log Streaming (Loki)")
-try:
-    log_res = requests.get(f"{ML_URL}/analyze-logs", timeout=2).json()
-    logs = log_res.get("recent_logs", [])
-    if logs:
-        df_l = pd.DataFrame(logs)
-        df_l["time"] = (pd.to_datetime(df_l["timestamp"], unit='s') + pd.Timedelta(hours=5, minutes=30)).dt.strftime('%H:%M:%S')
-        filter_lvl = st.multiselect("Filter by Level", ["info", "warning", "error", "critical", "debug"], default=["error", "warning", "critical"])
-        if filter_lvl:
-            df_l = df_l[df_l['level'].isin(filter_lvl)]
-        
-        def color_row(row):
-            if row['level'] in ['error', 'critical']: return ['background-color: rgba(239, 68, 68, 0.2)'] * len(row)
-            if row['level'] == 'warning': return ['background-color: rgba(245, 158, 11, 0.2)'] * len(row)
-            if row['level'] == 'debug': return ['background-color: rgba(59, 130, 246, 0.2)'] * len(row)
-            return [''] * len(row)
-            
-        st.dataframe(df_l[["time", "level", "category", "message"]].style.apply(color_row, axis=1), use_container_width=True, height=400)
+
+@st.fragment(run_every=RUN_EVERY)
+def incidents_page():
+    data = (api(ML_URL, "/api/incidents", limit=200) or {}).get("incidents", [])
+    open_ = [i for i in data if i["status"] == "open"]
+    k = st.columns(4)
+    k[0].metric("Open", len(open_))
+    k[1].metric("Critical (all time)", sum(i["severity"] == "critical" for i in data))
+    resolved = [i for i in data if i["status"] == "resolved"]
+    mttr = sum(i["duration_s"] for i in resolved) / len(resolved) / 60 if resolved else 0
+    k[2].metric("MTTR", f"{mttr:.1f} min" if resolved else "—")
+    k[3].metric("Total recorded", len(data))
+
+    if open_:
+        st.markdown("#### Open incidents")
+    for inc in open_:
+        color = SEV_COLORS[inc["severity"]]
+        ev = "".join(f'<div class="ev">• {e}</div>' for e in inc["evidence"])
+        cols = st.columns([6, 1])
+        cols[0].markdown(
+            f'<div class="card" style="border-left:3px solid {color}">{pill(inc["severity"].upper(), color)} '
+            f'<span class="muted">#{inc["id"]} · opened {ts_local(inc["opened_at"])} · '
+            f'{inc["duration_s"] / 60:.1f} min · confidence {inc["confidence"]:.0%}</span>'
+            f'<h4 style="margin-top:6px">{inc["title"]}</h4>{ev}'
+            f'<div class="ev" style="margin-top:6px"><b>Action:</b> {inc["action"]}</div></div>',
+            unsafe_allow_html=True)
+        if cols[1].button("Resolve", key=f"res{inc['id']}", use_container_width=True):
+            api(ML_URL, f"/api/incidents/{inc['id']}/resolve", method="post")
+            st.rerun(scope="fragment")
+
+    st.markdown("#### History")
+    if data:
+        df = pd.DataFrame([{
+            "ID": i["id"], "Opened": ts_local(i["opened_at"], "%d %b %H:%M:%S"), "Severity": i["severity"],
+            "Root cause": i["title"], "Confidence": i["confidence"], "Duration (min)": round(i["duration_s"] / 60, 1),
+            "Status": i["status"]} for i in data])
+        st.dataframe(df, use_container_width=True, hide_index=True, height=360, column_config={
+            "Confidence": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.2f")})
+        st.download_button("Export CSV", df.to_csv(index=False).encode(), "incidents.csv", "text/csv")
     else:
-        st.write("Fetching logs...")
-except:
-    st.write("Could not reach Loki logs stream.")
+        st.success("No incidents recorded yet.")
 
-time.sleep(refresh_rate)
-st.rerun()
+
+@st.fragment(run_every=RUN_EVERY)
+def logs_page():
+    c = st.columns([2, 2, 1])
+    levels = c[0].multiselect("Levels", ["critical", "error", "warning", "info"], default=["error", "warning"])
+    search = c[1].text_input("Search", placeholder="e.g. db_connection or /api/orders")
+    limit = c[2].selectbox("Rows", [100, 200, 500], index=1)
+    data = api(ML_URL, "/api/logs", levels=",".join(levels), limit=limit, minutes=window)
+    if not data:
+        st.error("Could not reach Loki through the ML engine.")
+        return
+    counts = data["levels"]
+    k = st.columns(4)
+    for col, lvl in zip(k, ["critical", "error", "warning", "info"]):
+        col.metric(f"{lvl} ({window}m)", f"{counts.get(lvl, 0):,}")
+    logs = pd.DataFrame(data["logs"])
+    if logs.empty:
+        st.info("No log lines match.")
+        return
+    if search:
+        mask = logs.apply(lambda r: search.lower() in " ".join(str(v) for v in r.values).lower(), axis=1)
+        logs = logs[mask]
+    logs["Time"] = to_local(logs["timestamp"]).dt.strftime("%H:%M:%S")
+    view = logs[["Time", "level", "category", "message", "endpoint", "error_type"]].rename(
+        columns=str.capitalize).rename(columns={"Error_type": "Error type"})
+
+    def tint(row):
+        color = {"critical": "#EF444433", "error": "#EF44441F", "warning": "#EAB3081A"}.get(row["Level"], "")
+        return [f"background-color: {color}" if color else ""] * len(row)
+
+    st.dataframe(view.style.apply(tint, axis=1), use_container_width=True, hide_index=True, height=520)
+
+
+def chaos_page():
+    st.markdown('<div class="muted">Inject a fault, then watch the Overview and Anomalies pages: the engine '
+                'should detect it within ~30 s, open an incident with a root cause, and auto-resolve it about '
+                '2 minutes after you clear the fault.</div>', unsafe_allow_html=True)
+    st.write("")
+    status = api(BACKEND_URL, "/chaos")
+    if not status:
+        st.error("Backend is unreachable.")
+        return
+    cols = st.columns(4)
+    for i, f in enumerate(status["faults"]):
+        with cols[i % 4]:
+            with st.container(border=True):
+                st.markdown(f"**{f['id'].replace('-', ' ').title()}** "
+                            + (pill("ACTIVE", SEV_COLORS["critical"]) if f["active"] else ""), unsafe_allow_html=True)
+                st.caption(f["description"])
+                new = st.toggle("Inject", value=f["active"], key=f"fault-{f['id']}")
+                if new != f["active"]:
+                    api(BACKEND_URL, f"/chaos/{f['id']}", method="post", active=str(new).lower())
+                    st.rerun()
+    st.write("")
+    a, b = st.columns([1, 4])
+    if a.button("Clear all faults", type="primary", use_container_width=True):
+        api(BACKEND_URL, "/chaos/reset", method="post")
+        for f in status["faults"]:
+            st.session_state.pop(f"fault-{f['id']}", None)
+        st.rerun()
+    b.markdown(f'<div class="muted" style="padding-top:8px">Current synthetic load: '
+               f'{status["request_rate"]:.1f} req/s</div>', unsafe_allow_html=True)
+
+
+def alerts_page():
+    s = api(ML_URL, "/api/alerts")
+    if not s:
+        st.error("ML engine is unreachable.")
+        return
+    c = st.columns(3)
+    with c[0], st.container(border=True):
+        st.markdown("**Email**")
+        st.markdown(pill("ENABLED", "#22C55E") if s["email"]["enabled"] else pill("NOT CONFIGURED", COLORS["muted"]),
+                    unsafe_allow_html=True)
+        st.caption(f"To: {s['email']['to'] or '—'} via {s['email']['host']}")
+    with c[1], st.container(border=True):
+        st.markdown("**Webhook (Slack-compatible)**")
+        st.markdown(pill("ENABLED", "#22C55E") if s["webhook"]["enabled"] else pill("NOT CONFIGURED", COLORS["muted"]),
+                    unsafe_allow_html=True)
+        st.caption("Posts `{\"text\": ...}` to ALERT_WEBHOOK_URL")
+    with c[2], st.container(border=True):
+        st.markdown("**Policy**")
+        st.markdown(pill(f"≥ {s['min_severity'].upper()}", SEV_COLORS.get(s["min_severity"], COLORS["muted"])),
+                    unsafe_allow_html=True)
+        st.caption("Alert on new incidents and escalations at or above this severity, and on resolution.")
+    st.info("Alerts are sent by the ML engine, so they fire even when no one has the dashboard open. "
+            "Configure them in `.env` (see `.env.example`) and restart: `docker compose up -d ml-model`.")
+    if st.button("Send test alert"):
+        s = api(ML_URL, "/api/alerts/test", method="post", timeout=20) or s
+    st.markdown("#### Recent notifications")
+    if s["recent"]:
+        st.dataframe(pd.DataFrame([{"Time": ts_local(r["time"]), "Channel": r["channel"], "Subject": r["subject"],
+                                    "Delivered": "✓" if r["ok"] else "✗", "Error": r["error"] or ""}
+                                   for r in s["recent"]]), use_container_width=True, hide_index=True)
+    else:
+        st.caption("Nothing sent yet.")
+
+
+SUBTITLES = {
+    "Overview": "Live golden signals, health score and AI insights",
+    "Anomalies & RCA": "Multivariate anomaly detection and ranked root-cause hypotheses",
+    "Forecast": "Capacity forecasting with prediction intervals",
+    "Incidents": "Automatically opened, deduplicated and resolved incidents",
+    "Logs": "Structured logs from Loki",
+    "Chaos Lab": "Inject failures into the backend to exercise the pipeline",
+    "Alerts": "Notification channels and delivery history",
+}
+header(page, SUBTITLES[page])
+{"Overview": overview_page, "Anomalies & RCA": anomalies_page, "Forecast": forecast_page,
+ "Incidents": incidents_page, "Logs": logs_page, "Chaos Lab": chaos_page, "Alerts": alerts_page}[page]()

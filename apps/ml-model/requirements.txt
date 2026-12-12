@@ -1,8 +1,8 @@
-fastapi
-uvicorn
-requests
-pydantic
-scikit-learn
-pandas
-numpy
-prometheus-api-client
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+requests==2.32.3
+numpy==2.2.1
+pandas==2.2.3
+scikit-learn==1.6.0
+statsmodels==0.14.4
+prometheus-client==0.21.1
