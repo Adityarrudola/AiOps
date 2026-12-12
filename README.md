@@ -38,90 +38,15 @@ Everything runs locally with one command.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph App["Application"]
-        BE["Backend (FastAPI)<br/>synthetic traffic +<br/>chaos injection"]
-    end
-
-    subgraph Telemetry["Telemetry"]
-        PROM[("Prometheus<br/>metrics TSDB")]
-        LOKI[("Loki<br/>log store")]
-        CAD["cAdvisor<br/>container metrics"]
-    end
-
-    subgraph AI["AIOps engine"]
-        ML["ML engine (FastAPI)<br/>IsolationForest · RCA<br/>Holt-Winters · incidents"]
-        DB[("SQLite<br/>incidents")]
-    end
-
-    subgraph UI["Visualisation & alerting"]
-        ST["Sentinel web console<br/>(SPA via nginx)"]
-        GF["Grafana"]
-        AL["Email / Webhook"]
-    end
-
-    BE -- "/metrics (scrape 5s)" --> PROM
-    CAD -- "scrape 15s" --> PROM
-    BE -- "push JSON logs" --> LOKI
-    PROM -- "PromQL" --> ML
-    LOKI -- "LogQL" --> ML
-    ML --> DB
-    ML -- "/metrics" --> PROM
-    ML -- "notify" --> AL
-    ST -- "/ml → REST" --> ML
-    ST -- "/backend → chaos toggles" --> BE
-    ST -- "/prom → PromQL (read-only)" --> PROM
-    GF --> PROM
-    GF --> LOKI
-```
+![Architecture](docs/diagrams/architecture.png)
 
 ### Detection-to-alert flow
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant U as Operator
-    participant BE as Backend
-    participant P as Prometheus
-    participant L as Loki
-    participant ML as ML engine
-    participant N as Email / Webhook
-
-    U->>BE: Inject fault (e.g. db-outage)
-    BE-->>P: Error ratio and latency rise
-    BE-->>L: db_connection_fail log lines
-    loop every 15 s
-        ML->>P: Fetch 30 min of 6 signals
-        ML->>L: Count recent error types
-        ML->>ML: IsolationForest + robust z-scores
-        ML->>ML: Rank root-cause hypotheses
-    end
-    ML->>ML: Open incident "Database connectivity failure"
-    ML->>N: Alert (severity ≥ ALERT_MIN_SEVERITY)
-    U->>BE: Clear fault
-    ML->>ML: 2 min without anomalies, auto-resolve
-    ML->>N: Resolved notification
-```
+![Detection-to-alert flow](docs/diagrams/detection-flow.png)
 
 ## How the AI works
 
-```mermaid
-flowchart TD
-    A["6 signals from Prometheus<br/>CPU · memory · req/s · error ratio · p95 latency · queue"] --> B["Align to 15 s grid"]
-    B --> C["Baseline = data older than 3 min<br/>(median, MAD per signal)"]
-    C --> D["Robust z-score per signal"]
-    C --> E["IsolationForest trained on baseline"]
-    D --> F{"Anomalous?<br/>forest outlier AND |z| ≥ 3.5<br/>or |z| ≥ 5.25 or hard limit"}
-    E --> F
-    F -- yes --> G["Abnormal signals + z-scores"]
-    H["Loki: error_type counts, last 3 min"] --> I
-    J["Memory slope (linear fit, 5 min)"] --> I
-    G --> I["Score 8 root-cause hypotheses<br/>weighted metric + log evidence"]
-    I --> K["Severity: medium / high / critical"]
-    K --> M["Open or update incident<br/>(one per root cause)"]
-    M --> N["Alert if severity ≥ threshold<br/>and not already sent at this level"]
-```
+![How the AI works](docs/diagrams/ai-pipeline.png)
 
 - **Why a baseline window?** The forest and the z-scores learn from data older than the last 3 minutes. A fault that has just started is then scored against normal behaviour instead of being absorbed into the "normal" it is compared with.
 - **Why both IsolationForest and z-scores?** The forest catches unusual *combinations* of signals, and the z-scores *explain* which signals are responsible. Requiring both for moderate deviations keeps false positives down, while very large deviations and hard limits (CPU ≥ 90%, error ratio ≥ 15%, p95 ≥ 1 s) always count.
