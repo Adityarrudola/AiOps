@@ -568,7 +568,16 @@
             "uid": "prometheus"
           },
           "expr": "aiops_health_score",
-          "legendFormat": "Health score & anomaly score"
+          "legendFormat": "Health score"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "aiops_anomaly_score * 100",
+          "legendFormat": "Anomaly score \u00d7100"
         }
       ]
     },

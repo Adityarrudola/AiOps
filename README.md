@@ -139,6 +139,10 @@ cp .env.example .env        # optional: alert settings
 docker compose up -d --build
 ```
 
+All seven containers start under one Compose project:
+
+![Docker Desktop showing the aiops stack running](docs/screenshots/docker.png)
+
 Open **http://localhost:8501**. The ML engine needs about **8 minutes** of history before the IsolationForest has a full baseline. Until then it uses z-scores only.
 
 Stop with `docker compose down`, or `docker compose down -v` to also delete stored metrics, logs and incidents.
@@ -150,6 +154,12 @@ Stop with `docker compose down`, or `docker compose down -v` to also delete stor
 | ![Anomalies](docs/screenshots/anomalies.png) | ![Incidents](docs/screenshots/incidents.png) |
 | **Forecast** | **Chaos lab** |
 | ![Forecast](docs/screenshots/forecast.png) | ![Chaos lab](docs/screenshots/chaos.png) |
+
+### Grafana
+
+A provisioned **AIOps Overview** dashboard (http://localhost:3000) shows the same data alongside per-endpoint throughput, errors by type, latency percentiles and a timeline of injected chaos faults.
+
+![Grafana AIOps Overview dashboard](docs/screenshots/grafana.png)
 
 The console is a dependency-free single-page app. nginx serves it and proxies `/ml`, `/backend` and read-only `/prom` to the services, so the browser never needs direct access to container ports. Tabs use hash routing (`#overview`, `#incidents`, …) and keep refreshing in place.
 
